@@ -1,0 +1,16 @@
+# Secrets & local state
+.env
+.env.*
+!.env.example
+manifest.json
+upload-errors.log
+
+# Dependencies & build artifacts
+node_modules/
+.next/
+.vercel/
+.expo/
+dist/
+android/
+ios/
+*.log

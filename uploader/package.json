@@ -1,0 +1,19 @@
+{
+  "name": "music-b2-uploader",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Uploads local audio library to Backblaze B2 and builds metadata manifest",
+  "scripts": {
+    "dry-run": "node upload.mjs --dry-run",
+    "upload": "node upload.mjs",
+    "seed": "node seed-db.mjs",
+    "sync": "node upload.mjs && node seed-db.mjs"
+  },
+  "dependencies": {
+    "@aws-sdk/client-s3": "^3.900.0",
+    "dotenv": "^16.4.7",
+    "music-metadata": "^11.0.0",
+    "pg": "^8.16.0"
+  }
+}
