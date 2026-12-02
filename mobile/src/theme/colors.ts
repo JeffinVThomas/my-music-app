@@ -1,0 +1,17 @@
+export const colors = {
+  bgBase: '#121212',
+  bgSurface: '#18181D',
+  bgCard: '#1F1F26',
+  bgElevated: '#282832',
+  bgOverlay: 'rgba(0, 0, 0, 0.45)',
+  borderSubtle: 'rgba(255, 255, 255, 0.08)',
+  borderStrong: 'rgba(255, 255, 255, 0.18)',
+  textPrimary: '#FFFFFF',
+  textSecondary: '#B3B3BE',
+  textMuted: '#7E7E8B',
+  spotifyGreen: '#1DB954',
+  spotifyGreenDark: '#0A1A0F',
+  danger: '#FF6B6B',
+  warning: '#F59E0B',
+  white: '#FFFFFF',
+} as const;
