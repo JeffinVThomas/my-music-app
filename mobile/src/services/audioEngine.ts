@@ -9,6 +9,7 @@ import {
 import Constants from 'expo-constants';
 import { Platform } from 'react-native';
 import type { Track } from '../types';
+import { ensureArtworkUris, getArtworkUriForTrack } from './artworkLoader';
 
 let playlistInstance: AudioPlaylist | null = null;
 let audioInitialized = false;
@@ -24,7 +25,6 @@ export async function ensureAudioPlaylist(): Promise<AudioPlaylist> {
 
   if (!audioInitialized) {
     await setAudioModeAsync({
-      // Keep true everywhere so Expo Go also keeps playing when backgrounded
       shouldPlayInBackground: true,
       playsInSilentMode: true,
       interruptionMode: 'doNotMix',
@@ -32,6 +32,7 @@ export async function ensureAudioPlaylist(): Promise<AudioPlaylist> {
 
     if (Platform.OS === 'android' && supportsLockScreen) {
       await requestNotificationPermissionsAsync().catch(() => {});
+      void ensureArtworkUris();
     }
     audioInitialized = true;
   }
@@ -65,12 +66,14 @@ export async function loadPlaylistWindow(
 
   if (canBindLockScreenService()) {
     try {
+      const artworkUrl = await getArtworkUriForTrack(currentTrack.id);
       playlist.setActiveForLockScreen(
         true,
         {
           title: currentTrack.title,
           artist: currentTrack.artist || 'Music Vault',
           albumTitle: currentTrack.album || 'My Library',
+          artworkUrl,
         },
         {
           showNextTrack: true,
@@ -84,13 +87,18 @@ export async function loadPlaylistWindow(
   return playlist;
 }
 
-export function updateLockScreenTrack(playlist: AudioPlaylist, track: Track): void {
+export async function updateLockScreenTrack(
+  playlist: AudioPlaylist,
+  track: Track
+): Promise<void> {
   if (!canBindLockScreenService()) return;
   try {
+    const artworkUrl = await getArtworkUriForTrack(track.id);
     playlist.updateLockScreenMetadata({
       title: track.title,
       artist: track.artist || 'Music Vault',
       albumTitle: track.album || 'My Library',
+      artworkUrl,
     });
   } catch {
     // Ignore outside standalone build

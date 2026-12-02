@@ -15,11 +15,15 @@ const PALETTES: readonly TrackPalette[] = [
   { gradient: ['#22C55E', '#0EA5E9'], backdropTop: '#0369A1', miniCardBg: '#0D3147' },
 ];
 
-export function pickPalette(seed: string | number): TrackPalette {
+export function pickPaletteIndex(seed: string | number): number {
   const str = String(seed);
   let hash = 0;
   for (let i = 0; i < str.length; i++) {
     hash = (hash * 31 + str.charCodeAt(i)) >>> 0;
   }
-  return PALETTES[hash % PALETTES.length];
+  return hash % PALETTES.length;
+}
+
+export function pickPalette(seed: string | number): TrackPalette {
+  return PALETTES[pickPaletteIndex(seed)];
 }

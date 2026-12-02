@@ -9,10 +9,9 @@
     "android": {
       "package": "com.jeffinvthomas.musicvault",
       "adaptiveIcon": {
-        "backgroundColor": "#121212",
+        "backgroundColor": "#000000",
         "foregroundImage": "./assets/android-icon-foreground.png",
-        "backgroundImage": "./assets/android-icon-background.png",
-        "monochromeImage": "./assets/android-icon-monochrome.png"
+        "backgroundImage": "./assets/android-icon-background.png"
       },
       "predictiveBackGestureEnabled": false,
       "permissions": [
@@ -29,7 +28,8 @@
           "enableBackgroundPlayback": true
         }
       ],
-      "expo-secure-store"
+      "expo-secure-store",
+      "expo-asset"
     ],
     "extra": {
       "eas": {
