@@ -80,15 +80,16 @@ export function PlaylistsScreen({ onSelectTrackActions }: PlaylistsScreenProps) 
         <FlatList
           data={activeTracks}
           keyExtractor={(item) => item.id}
+          removeClippedSubviews
           renderItem={({ item }) => (
             <TrackRow
               track={item}
               isActive={currentTrack?.id === item.id}
               isPlaying={currentTrack?.id === item.id && isPlaying}
               isCached={cachedTrackSet.has(item.id)}
-              onPlay={() => void playTrack(item, activeTracks)}
-              onToggleFavorite={() => void toggleFavorite(item.id)}
-              onMorePress={() => onSelectTrackActions(item)}
+              onPlay={(t) => void playTrack(t, activeTracks)}
+              onToggleFavorite={(id) => void toggleFavorite(id)}
+              onMorePress={onSelectTrackActions}
             />
           )}
           ListFooterComponent={

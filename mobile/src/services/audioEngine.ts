@@ -1,54 +1,120 @@
 import {
-  AudioPlayer,
-  AudioStatus,
-  createAudioPlayer,
+  AudioPlaylist,
+  AudioPlaylistStatus,
+  AudioSource,
+  createAudioPlaylist,
   requestNotificationPermissionsAsync,
   setAudioModeAsync,
 } from 'expo-audio';
+import Constants from 'expo-constants';
 import { Platform } from 'react-native';
 import type { Track } from '../types';
 
-let playerInstance: AudioPlayer | null = null;
+let playlistInstance: AudioPlaylist | null = null;
 let audioInitialized = false;
 
-export async function ensureAudioSetup(): Promise<AudioPlayer> {
+function canBindLockScreenService(): boolean {
+  // Expo Go runs with __DEV__ === true and lacks the standalone foreground service
+  if (__DEV__ || Constants.appOwnership === 'expo') return false;
+  return true;
+}
+
+export async function ensureAudioPlaylist(): Promise<AudioPlaylist> {
+  const supportsLockScreen = canBindLockScreenService();
+
   if (!audioInitialized) {
     await setAudioModeAsync({
+      // Keep true everywhere so Expo Go also keeps playing when backgrounded
       shouldPlayInBackground: true,
       playsInSilentMode: true,
       interruptionMode: 'doNotMix',
-    });
-    if (Platform.OS === 'android') {
+    }).catch(() => {});
+
+    if (Platform.OS === 'android' && supportsLockScreen) {
       await requestNotificationPermissionsAsync().catch(() => {});
     }
     audioInitialized = true;
   }
 
-  if (!playerInstance) {
-    playerInstance = createAudioPlayer(null, {
+  if (!playlistInstance) {
+    playlistInstance = createAudioPlaylist({
+      sources: [],
       updateInterval: 500,
-      keepAudioSessionActive: true,
+      loop: 'none',
     });
   }
-  return playerInstance;
+  return playlistInstance;
 }
 
-export async function playAudioUri(uri: string, track: Track): Promise<AudioPlayer> {
-  const player = await ensureAudioSetup();
-  player.replace({ uri, name: track.title });
-  player.play();
-  player.setActiveForLockScreen(true, {
-    title: track.title,
-    artist: track.artist || 'Music Vault',
-    albumTitle: track.album || 'My Library',
-  });
-  return player;
+export async function loadPlaylistWindow(
+  sources: AudioSource[],
+  startIndex: number,
+  currentTrack: Track,
+  loopSingle: boolean
+): Promise<AudioPlaylist> {
+  const playlist = await ensureAudioPlaylist();
+  playlist.clear();
+  for (const source of sources) {
+    playlist.add(source);
+  }
+  playlist.loop = loopSingle ? 'single' : 'none';
+  if (sources.length > 0) {
+    playlist.skipTo(Math.max(0, Math.min(startIndex, sources.length - 1)));
+    playlist.play();
+  }
+
+  if (canBindLockScreenService()) {
+    try {
+      playlist.setActiveForLockScreen(
+        true,
+        {
+          title: currentTrack.title,
+          artist: currentTrack.artist || 'Music Vault',
+          albumTitle: currentTrack.album || 'My Library',
+        },
+        {
+          showNextTrack: true,
+          showPreviousTrack: true,
+        }
+      );
+    } catch {
+      // Lock screen service requires standalone/dev build
+    }
+  }
+  return playlist;
 }
 
-export function subscribeAudioStatus(
-  player: AudioPlayer,
-  onStatus: (status: AudioStatus) => void
+export function updateLockScreenTrack(playlist: AudioPlaylist, track: Track): void {
+  if (!canBindLockScreenService()) return;
+  try {
+    playlist.updateLockScreenMetadata({
+      title: track.title,
+      artist: track.artist || 'Music Vault',
+      albumTitle: track.album || 'My Library',
+    });
+  } catch {
+    // Ignore outside standalone build
+  }
+}
+
+export function clearLockScreen(playlist: AudioPlaylist | null): void {
+  if (!playlist || !canBindLockScreenService()) return;
+  try {
+    playlist.clearLockScreenControls();
+  } catch {
+    // Ignore outside standalone build
+  }
+}
+
+export function subscribePlaylistEvents(
+  playlist: AudioPlaylist,
+  onStatus: (status: AudioPlaylistStatus) => void,
+  onTrackChanged: (data: { previousIndex: number; currentIndex: number }) => void
 ): () => void {
-  const sub = player.addListener('playbackStatusUpdate', onStatus);
-  return () => sub.remove();
+  const statusSub = playlist.addListener('playlistStatusUpdate', onStatus);
+  const trackSub = playlist.addListener('trackChanged', onTrackChanged);
+  return () => {
+    statusSub.remove();
+    trackSub.remove();
+  };
 }

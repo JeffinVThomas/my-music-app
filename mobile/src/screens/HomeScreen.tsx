@@ -1,5 +1,5 @@
 import { LinearGradient } from 'expo-linear-gradient';
-import React, { useMemo, useState } from 'react';
+import React, { useCallback, useMemo, useState } from 'react';
 import {
   FlatList,
   ScrollView,
@@ -221,6 +221,35 @@ export function HomeScreen({ onSelectTrackActions }: HomeScreenProps) {
     </View>
   );
 
+  const handlePlayTrack = useCallback(
+    (track: Track) => {
+      void playTrack(track, filteredTracks);
+    },
+    [playTrack, filteredTracks]
+  );
+
+  const handleToggleFavorite = useCallback(
+    (trackId: string) => {
+      void toggleFavorite(trackId);
+    },
+    [toggleFavorite]
+  );
+
+  const renderTrackItem = useCallback(
+    ({ item }: { item: Track }) => (
+      <TrackRow
+        track={item}
+        isActive={currentTrack?.id === item.id}
+        isPlaying={currentTrack?.id === item.id && isPlaying}
+        isCached={cachedTrackSet.has(item.id)}
+        onPlay={handlePlayTrack}
+        onToggleFavorite={handleToggleFavorite}
+        onMorePress={onSelectTrackActions}
+      />
+    ),
+    [currentTrack?.id, isPlaying, cachedTrackSet, handlePlayTrack, handleToggleFavorite, onSelectTrackActions]
+  );
+
   return (
     <FlatList
       data={filteredTracks}
@@ -230,17 +259,8 @@ export function HomeScreen({ onSelectTrackActions }: HomeScreenProps) {
       initialNumToRender={16}
       maxToRenderPerBatch={20}
       windowSize={7}
-      renderItem={({ item }) => (
-        <TrackRow
-          track={item}
-          isActive={currentTrack?.id === item.id}
-          isPlaying={currentTrack?.id === item.id && isPlaying}
-          isCached={cachedTrackSet.has(item.id)}
-          onPlay={() => void playTrack(item, filteredTracks)}
-          onToggleFavorite={() => void toggleFavorite(item.id)}
-          onMorePress={() => onSelectTrackActions(item)}
-        />
-      )}
+      removeClippedSubviews
+      renderItem={renderTrackItem}
       ListEmptyComponent={
         <Text style={[typography.body, styles.empty]}>
           {filter === 'cached'

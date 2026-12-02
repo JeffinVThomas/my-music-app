@@ -15,7 +15,7 @@ import { LoginScreen } from '../screens/LoginScreen';
 import { NowPlayingScreen } from '../screens/NowPlayingScreen';
 import { PlaylistsScreen } from '../screens/PlaylistsScreen';
 import { SettingsScreen } from '../screens/SettingsScreen';
-import { useMusic } from '../state/MusicContext';
+import { useMusic, usePlaybackTime } from '../state/MusicContext';
 import { colors, sharedStyles, spacing } from '../theme';
 import type { Track } from '../types';
 
@@ -29,8 +29,6 @@ export function AppShell() {
     currentTrack,
     isPlaying,
     isBuffering,
-    positionSec,
-    durationSec,
     cachedTrackSet,
     togglePlayPause,
     toggleFavorite,
@@ -39,6 +37,7 @@ export function AppShell() {
     cacheTrackOffline,
     deleteTrack,
   } = useMusic();
+  const { positionSec, durationSec } = usePlaybackTime();
 
   const [tab, setTab] = useState<TabKey>('home');
   const [fullPlayerOpen, setFullPlayerOpen] = useState(false);

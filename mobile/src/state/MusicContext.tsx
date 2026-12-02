@@ -1,4 +1,4 @@
-import type { AudioPlayer } from 'expo-audio';
+import type { AudioPlaylist } from 'expo-audio';
 import * as DocumentPicker from 'expo-document-picker';
 import { File, UploadType } from 'expo-file-system';
 import React, {
@@ -24,7 +24,12 @@ import {
   removeTrackFromPlaylistRequest,
   toggleFavoriteRequest,
 } from '../services/apiClient';
-import { playAudioUri, subscribeAudioStatus } from '../services/audioEngine';
+import {
+  clearLockScreen,
+  loadPlaylistWindow,
+  subscribePlaylistEvents,
+  updateLockScreenTrack,
+} from '../services/audioEngine';
 import { clearSession, loadSession, saveSession } from '../services/authStorage';
 import {
   cacheTrackFromUrl,
@@ -65,8 +70,6 @@ interface MusicContextValue {
   currentTrack: Track | null;
   isPlaying: boolean;
   isBuffering: boolean;
-  positionSec: number;
-  durationSec: number;
   shuffleOn: boolean;
   repeatMode: RepeatMode;
   sleepMinutes: SleepTimerMinutes;
@@ -96,7 +99,44 @@ interface MusicContextValue {
   wipeCache: () => Promise<void>;
 }
 
+interface PlaybackTimeContextValue {
+  positionSec: number;
+  durationSec: number;
+}
+
 const MusicContext = createContext<MusicContextValue | null>(null);
+const PlaybackTimeContext = createContext<PlaybackTimeContextValue>({
+  positionSec: 0,
+  durationSec: 0,
+});
+
+function pickAdjacentTrack(
+  anchor: Track,
+  activeQueue: Track[],
+  direction: -1 | 1,
+  shuffleOn: boolean,
+  repeatMode: RepeatMode
+): Track | null {
+  if (activeQueue.length <= 1) return null;
+
+  if (shuffleOn) {
+    const candidates = activeQueue.filter((t) => t.id !== anchor.id);
+    if (candidates.length === 0) return null;
+    return candidates[Math.floor(Math.random() * candidates.length)];
+  }
+
+  const idx = activeQueue.findIndex((t) => t.id === anchor.id);
+  if (idx === -1) return activeQueue[0];
+
+  const target = idx + direction;
+  if (target >= 0 && target < activeQueue.length) {
+    return activeQueue[target];
+  }
+  if (repeatMode === 'all') {
+    return direction === 1 ? activeQueue[0] : activeQueue[activeQueue.length - 1];
+  }
+  return null;
+}
 
 export function MusicProvider({ children }: { children: React.ReactNode }) {
   const [booting, setBooting] = useState(true);
@@ -123,10 +163,26 @@ export function MusicProvider({ children }: { children: React.ReactNode }) {
     cachedIds: [],
   });
 
-  const playerRef = useRef<AudioPlayer | null>(null);
+  const playlistRef = useRef<AudioPlaylist | null>(null);
   const unsubRef = useRef<(() => void) | null>(null);
   const sleepTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const finishingGuardRef = useRef(false);
+  const windowTracksRef = useRef<Track[]>([]);
+  const suppressTransitionRef = useRef(false);
+
+  const tokenRef = useRef(token);
+  tokenRef.current = token;
+  const tracksRef = useRef(tracks);
+  tracksRef.current = tracks;
+  const queueRef = useRef(queue);
+  queueRef.current = queue;
+  const currentTrackRef = useRef(currentTrack);
+  currentTrackRef.current = currentTrack;
+  const shuffleRef = useRef(shuffleOn);
+  shuffleRef.current = shuffleOn;
+  const repeatRef = useRef(repeatMode);
+  repeatRef.current = repeatMode;
+  const positionSecRef = useRef(positionSec);
+  positionSecRef.current = positionSec;
 
   const pinnedTrackIds = useMemo(() => {
     const ids = new Set<string>();
@@ -139,12 +195,27 @@ export function MusicProvider({ children }: { children: React.ReactNode }) {
     return ids;
   }, [playlists, pinnedPlaylistIds]);
 
+  const pinnedTrackIdsRef = useRef(pinnedTrackIds);
+  pinnedTrackIdsRef.current = pinnedTrackIds;
+
   const cachedTrackSet = useMemo(() => new Set(cacheStats.cachedIds), [cacheStats.cachedIds]);
 
   const refreshCacheStats = useCallback(async () => {
     const stats = await getCacheStats();
     setCacheStats(stats);
   }, []);
+
+  const resolveSource = useCallback(
+    async (track: Track, authToken: string): Promise<{ uri: string; name: string; isRemote: boolean }> => {
+      const cached = await getCachedTrackUri(track);
+      if (cached) {
+        return { uri: cached, name: track.id, isRemote: false };
+      }
+      const { url } = await getStreamUrlRequest(authToken, track.b2_key);
+      return { uri: url, name: track.id, isRemote: true };
+    },
+    []
+  );
 
   const syncWithServer = useCallback(
     async (authToken: string, knownVersion: number | null) => {
@@ -209,103 +280,217 @@ export function MusicProvider({ children }: { children: React.ReactNode }) {
     };
   }, [syncWithServer]);
 
-  const playTrackRef = useRef<(track: Track, list?: Track[]) => Promise<void>>(async () => {});
+  const handleTrackChanged = useCallback(
+    async ({ currentIndex }: { previousIndex: number; currentIndex: number }) => {
+      if (suppressTransitionRef.current) return;
+      const pl = playlistRef.current;
+      const authToken = tokenRef.current;
+      if (!pl || !authToken) return;
 
-  const playNext = useCallback(async () => {
-    const activeQueue = queue.length > 0 ? queue : tracks;
-    if (activeQueue.length === 0) return;
+      const sourceId = pl.sources[currentIndex]?.name;
+      if (!sourceId || sourceId === currentTrackRef.current?.id) return;
 
-    if (shuffleOn) {
-      const next = activeQueue[Math.floor(Math.random() * activeQueue.length)];
-      await playTrackRef.current(next, activeQueue);
-      return;
-    }
+      const nextTrack =
+        windowTracksRef.current.find((t) => t.id === sourceId) ||
+        tracksRef.current.find((t) => t.id === sourceId);
+      if (!nextTrack) return;
 
-    const idx = currentTrack ? activeQueue.findIndex((t) => t.id === currentTrack.id) : -1;
-    const nextIdx = idx + 1;
-    if (nextIdx >= activeQueue.length) {
-      if (repeatMode === 'all') {
-        await playTrackRef.current(activeQueue[0], activeQueue);
-      } else {
-        playerRef.current?.pause();
-        setIsPlaying(false);
+      currentTrackRef.current = nextTrack;
+      setCurrentTrack(nextTrack);
+      setPositionSec(0);
+      setDurationSec(nextTrack.duration_sec || 0);
+      updateLockScreenTrack(pl, nextTrack);
+
+      const activeSourceUri = pl.sources[currentIndex]?.uri;
+      if (activeSourceUri && activeSourceUri.startsWith('http')) {
+        void cacheTrackFromUrl(nextTrack, activeSourceUri, pinnedTrackIdsRef.current).then(() =>
+          refreshCacheStats()
+        );
       }
-      return;
-    }
-    await playTrackRef.current(activeQueue[nextIdx], activeQueue);
-  }, [queue, tracks, shuffleOn, currentTrack, repeatMode]);
 
-  const playPrev = useCallback(async () => {
-    if (positionSec > 4 && playerRef.current) {
-      await playerRef.current.seekTo(0);
-      return;
-    }
-    const activeQueue = queue.length > 0 ? queue : tracks;
-    if (activeQueue.length === 0) return;
-    const idx = currentTrack ? activeQueue.findIndex((t) => t.id === currentTrack.id) : 0;
-    const prevIdx = (idx - 1 + activeQueue.length) % activeQueue.length;
-    await playTrackRef.current(activeQueue[prevIdx], activeQueue);
-  }, [positionSec, queue, tracks, currentTrack]);
+      const activeQueue = queueRef.current.length > 0 ? queueRef.current : tracksRef.current;
 
-  const attachStatusListener = useCallback(
-    (player: AudioPlayer) => {
-      unsubRef.current?.();
-      unsubRef.current = subscribeAudioStatus(player, (status) => {
-        setIsPlaying(status.playing);
-        setIsBuffering(status.isBuffering);
-        setPositionSec(status.currentTime || 0);
-        if (status.duration > 0) setDurationSec(status.duration);
-
-        if (status.didJustFinish && !finishingGuardRef.current) {
-          finishingGuardRef.current = true;
-          setTimeout(() => {
-            finishingGuardRef.current = false;
-          }, 800);
-
-          if (repeatMode === 'one') {
-            player.seekTo(0).then(() => player.play());
-          } else {
-            void playNext();
+      // Slide the 3-slot window without disturbing the playing item
+      if (currentIndex >= windowTracksRef.current.length - 1) {
+        if (windowTracksRef.current.length >= 3) {
+          pl.remove(0);
+          windowTracksRef.current.shift();
+        }
+        const upcoming = pickAdjacentTrack(
+          nextTrack,
+          activeQueue,
+          1,
+          shuffleRef.current,
+          repeatRef.current
+        );
+        if (upcoming && upcoming.id !== nextTrack.id) {
+          try {
+            const src = await resolveSource(upcoming, authToken);
+            if (currentTrackRef.current?.id === nextTrack.id) {
+              pl.add({ uri: src.uri, name: src.name });
+              windowTracksRef.current.push(upcoming);
+            }
+          } catch {
+            // Will retry on manual skip
           }
         }
-      });
+      } else if (currentIndex === 0) {
+        if (windowTracksRef.current.length >= 3) {
+          pl.remove(windowTracksRef.current.length - 1);
+          windowTracksRef.current.pop();
+        }
+        const preceding = pickAdjacentTrack(
+          nextTrack,
+          activeQueue,
+          -1,
+          shuffleRef.current,
+          repeatRef.current
+        );
+        if (preceding && preceding.id !== nextTrack.id) {
+          try {
+            const src = await resolveSource(preceding, authToken);
+            if (currentTrackRef.current?.id === nextTrack.id) {
+              pl.insert({ uri: src.uri, name: src.name }, 0);
+              windowTracksRef.current.unshift(preceding);
+            }
+          } catch {
+            // Will retry on manual skip
+          }
+        }
+      }
     },
-    [repeatMode, playNext]
+    [resolveSource, refreshCacheStats]
+  );
+
+  const attachPlaylistListeners = useCallback(
+    (pl: AudioPlaylist) => {
+      unsubRef.current?.();
+      unsubRef.current = subscribePlaylistEvents(
+        pl,
+        (status) => {
+          setIsPlaying(status.playing);
+          setIsBuffering(status.isBuffering);
+          setPositionSec(status.currentTime || 0);
+          if (status.duration > 0) setDurationSec(status.duration);
+        },
+        (data) => {
+          void handleTrackChanged(data);
+        }
+      );
+    },
+    [handleTrackChanged]
   );
 
   const playTrack = useCallback(
     async (track: Track, queueList?: Track[]) => {
-      if (!token) return;
+      const authToken = tokenRef.current;
+      if (!authToken) return;
+
+      const activeQueue = queueList ?? (queueRef.current.length > 0 ? queueRef.current : tracksRef.current);
       if (queueList) setQueue(queueList);
+
+      currentTrackRef.current = track;
       setCurrentTrack(track);
       setPositionSec(0);
       setDurationSec(track.duration_sec || 0);
       setIsBuffering(true);
 
-      let uri = await getCachedTrackUri(track);
-      let signedUrl: string | null = null;
-      if (!uri) {
-        const res = await getStreamUrlRequest(token, track.b2_key);
-        signedUrl = res.url;
-        uri = signedUrl;
+      const prevTrack = pickAdjacentTrack(
+        track,
+        activeQueue,
+        -1,
+        shuffleRef.current,
+        repeatRef.current
+      );
+      const nextTrack = pickAdjacentTrack(
+        track,
+        activeQueue,
+        1,
+        shuffleRef.current,
+        repeatRef.current
+      );
+
+      const currentSrc = await resolveSource(track, authToken);
+      const [prevSrc, nextSrc] = await Promise.all([
+        prevTrack ? resolveSource(prevTrack, authToken).catch(() => null) : Promise.resolve(null),
+        nextTrack ? resolveSource(nextTrack, authToken).catch(() => null) : Promise.resolve(null),
+      ]);
+
+      const windowTracks: Track[] = [];
+      const sources: Array<{ uri: string; name: string }> = [];
+      if (prevTrack && prevSrc) {
+        windowTracks.push(prevTrack);
+        sources.push({ uri: prevSrc.uri, name: prevSrc.name });
+      }
+      const startIndex = sources.length;
+      windowTracks.push(track);
+      sources.push({ uri: currentSrc.uri, name: currentSrc.name });
+      if (nextTrack && nextSrc) {
+        windowTracks.push(nextTrack);
+        sources.push({ uri: nextSrc.uri, name: nextSrc.name });
       }
 
-      const player = await playAudioUri(uri, track);
-      playerRef.current = player;
-      attachStatusListener(player);
+      windowTracksRef.current = windowTracks;
+      suppressTransitionRef.current = true;
 
-      if (signedUrl) {
-        cacheTrackFromUrl(track, signedUrl, pinnedTrackIds).then(() => {
+      const pl = await loadPlaylistWindow(
+        sources,
+        startIndex,
+        track,
+        repeatRef.current === 'one'
+      );
+      playlistRef.current = pl;
+      attachPlaylistListeners(pl);
+
+      setTimeout(() => {
+        suppressTransitionRef.current = false;
+      }, 200);
+
+      if (currentSrc.isRemote) {
+        cacheTrackFromUrl(track, currentSrc.uri, pinnedTrackIdsRef.current).then(() => {
           void refreshCacheStats();
         });
       } else {
         void refreshCacheStats();
       }
     },
-    [token, attachStatusListener, pinnedTrackIds, refreshCacheStats]
+    [resolveSource, attachPlaylistListeners, refreshCacheStats]
   );
 
-  playTrackRef.current = playTrack;
+  const playNext = useCallback(async () => {
+    const pl = playlistRef.current;
+    if (pl && pl.currentIndex + 1 < pl.trackCount) {
+      pl.next();
+      return;
+    }
+    const activeQueue = queueRef.current.length > 0 ? queueRef.current : tracksRef.current;
+    if (activeQueue.length === 0) return;
+    if (shuffleRef.current) {
+      const pick = activeQueue[Math.floor(Math.random() * activeQueue.length)];
+      await playTrack(pick, activeQueue);
+    } else if (repeatRef.current === 'all') {
+      await playTrack(activeQueue[0], activeQueue);
+    }
+  }, [playTrack]);
+
+  const playPrev = useCallback(async () => {
+    const pl = playlistRef.current;
+    if (!pl) return;
+    if (positionSecRef.current > 4) {
+      await pl.seekTo(0);
+      return;
+    }
+    if (pl.currentIndex > 0) {
+      pl.previous();
+      return;
+    }
+    const activeQueue = queueRef.current.length > 0 ? queueRef.current : tracksRef.current;
+    if (activeQueue.length > 0 && repeatRef.current === 'all') {
+      await playTrack(activeQueue[activeQueue.length - 1], activeQueue);
+    } else {
+      await pl.seekTo(0);
+    }
+  }, [playTrack]);
 
   const signIn = useCallback(
     async (username: string, password: string) => {
@@ -319,8 +504,8 @@ export function MusicProvider({ children }: { children: React.ReactNode }) {
   );
 
   const signOut = useCallback(async () => {
-    playerRef.current?.pause();
-    playerRef.current?.clearLockScreenControls();
+    playlistRef.current?.pause();
+    clearLockScreen(playlistRef.current);
     await clearSession();
     await clearLocalLibrary();
     setToken(null);
@@ -340,27 +525,33 @@ export function MusicProvider({ children }: { children: React.ReactNode }) {
   );
 
   const togglePlayPause = useCallback(() => {
-    const player = playerRef.current;
-    if (!player) return;
-    if (player.playing) {
-      player.pause();
+    const pl = playlistRef.current;
+    if (!pl) return;
+    if (pl.playing) {
+      pl.pause();
       setIsPlaying(false);
     } else {
-      player.play();
+      pl.play();
       setIsPlaying(true);
     }
   }, []);
 
   const seekTo = useCallback(async (sec: number) => {
-    if (!playerRef.current) return;
-    await playerRef.current.seekTo(sec);
+    if (!playlistRef.current) return;
+    await playlistRef.current.seekTo(sec);
     setPositionSec(sec);
   }, []);
 
   const toggleShuffle = useCallback(() => setShuffleOn((s) => !s), []);
 
   const cycleRepeat = useCallback(() => {
-    setRepeatMode((m) => (m === 'off' ? 'all' : m === 'all' ? 'one' : 'off'));
+    setRepeatMode((m) => {
+      const next: RepeatMode = m === 'off' ? 'all' : m === 'all' ? 'one' : 'off';
+      if (playlistRef.current) {
+        playlistRef.current.loop = next === 'one' ? 'single' : 'none';
+      }
+      return next;
+    });
   }, []);
 
   const setSleepTimer = useCallback((mins: SleepTimerMinutes) => {
@@ -371,7 +562,7 @@ export function MusicProvider({ children }: { children: React.ReactNode }) {
     setSleepMinutes(mins);
     if (mins > 0) {
       sleepTimerRef.current = setTimeout(() => {
-        playerRef.current?.pause();
+        playlistRef.current?.pause();
         setIsPlaying(false);
         setSleepMinutes(0);
       }, mins * 60 * 1000);
@@ -418,7 +609,7 @@ export function MusicProvider({ children }: { children: React.ReactNode }) {
         return next;
       });
       if (currentTrack?.id === trackId) {
-        playerRef.current?.pause();
+        playlistRef.current?.pause();
         setCurrentTrack(null);
         setIsPlaying(false);
       }
@@ -570,52 +761,99 @@ export function MusicProvider({ children }: { children: React.ReactNode }) {
     setCacheStats(stats);
   }, []);
 
+  const musicValue = useMemo<MusicContextValue>(
+    () => ({
+      booting,
+      user,
+      token,
+      tracks,
+      playlists,
+      pinnedPlaylistIds,
+      catalogVersion,
+      syncing,
+      currentTrack,
+      isPlaying,
+      isBuffering,
+      shuffleOn,
+      repeatMode,
+      sleepMinutes,
+      cacheStats,
+      cachedTrackSet,
+      signIn,
+      signOut,
+      syncLibrary,
+      playTrack,
+      togglePlayPause,
+      playNext,
+      playPrev,
+      seekTo,
+      toggleShuffle,
+      cycleRepeat,
+      setSleepTimer,
+      toggleFavorite,
+      deleteTrack,
+      uploadTrackFromPhone,
+      createPlaylist,
+      deletePlaylist,
+      addTrackToPlaylist,
+      removeTrackFromPlaylist,
+      togglePlaylistPin,
+      cacheTrackOffline,
+      updateCacheCap,
+      wipeCache,
+    }),
+    [
+      booting,
+      user,
+      token,
+      tracks,
+      playlists,
+      pinnedPlaylistIds,
+      catalogVersion,
+      syncing,
+      currentTrack,
+      isPlaying,
+      isBuffering,
+      shuffleOn,
+      repeatMode,
+      sleepMinutes,
+      cacheStats,
+      cachedTrackSet,
+      signIn,
+      signOut,
+      syncLibrary,
+      playTrack,
+      togglePlayPause,
+      playNext,
+      playPrev,
+      seekTo,
+      toggleShuffle,
+      cycleRepeat,
+      setSleepTimer,
+      toggleFavorite,
+      deleteTrack,
+      uploadTrackFromPhone,
+      createPlaylist,
+      deletePlaylist,
+      addTrackToPlaylist,
+      removeTrackFromPlaylist,
+      togglePlaylistPin,
+      cacheTrackOffline,
+      updateCacheCap,
+      wipeCache,
+    ]
+  );
+
+  const timeValue = useMemo(
+    () => ({ positionSec, durationSec }),
+    [positionSec, durationSec]
+  );
+
   return (
-    <MusicContext.Provider
-      value={{
-        booting,
-        user,
-        token,
-        tracks,
-        playlists,
-        pinnedPlaylistIds,
-        catalogVersion,
-        syncing,
-        currentTrack,
-        isPlaying,
-        isBuffering,
-        positionSec,
-        durationSec,
-        shuffleOn,
-        repeatMode,
-        sleepMinutes,
-        cacheStats,
-        cachedTrackSet,
-        signIn,
-        signOut,
-        syncLibrary,
-        playTrack,
-        togglePlayPause,
-        playNext,
-        playPrev,
-        seekTo,
-        toggleShuffle,
-        cycleRepeat,
-        setSleepTimer,
-        toggleFavorite,
-        deleteTrack,
-        uploadTrackFromPhone,
-        createPlaylist,
-        deletePlaylist,
-        addTrackToPlaylist,
-        removeTrackFromPlaylist,
-        togglePlaylistPin,
-        cacheTrackOffline,
-        updateCacheCap,
-        wipeCache,
-      }}
-    >
-      {children}
+    <MusicContext.Provider value={musicValue}>
+      <PlaybackTimeContext.Provider value={timeValue}>
+        {children}
+      </PlaybackTimeContext.Provider>
     </MusicContext.Provider>
   );
 }
@@ -626,4 +864,8 @@ export function useMusic(): MusicContextValue {
     throw new Error('useMusic must be used inside MusicProvider');
   }
   return ctx;
+}
+
+export function usePlaybackTime(): PlaybackTimeContextValue {
+  return useContext(PlaybackTimeContext);
 }

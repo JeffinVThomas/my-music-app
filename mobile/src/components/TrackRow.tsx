@@ -1,5 +1,5 @@
 import { Ionicons } from '@expo/vector-icons';
-import React from 'react';
+import React, { memo } from 'react';
 import { StyleSheet, Text, TouchableOpacity, View } from 'react-native';
 import { colors, radius, spacing, typography } from '../theme';
 import type { Track } from '../types';
@@ -10,9 +10,9 @@ interface TrackRowProps {
   isActive: boolean;
   isPlaying: boolean;
   isCached: boolean;
-  onPlay: () => void;
-  onToggleFavorite: () => void;
-  onMorePress: () => void;
+  onPlay: (track: Track) => void;
+  onToggleFavorite: (trackId: string) => void;
+  onMorePress: (track: Track) => void;
 }
 
 export function formatDuration(sec: number | null): string {
@@ -22,7 +22,7 @@ export function formatDuration(sec: number | null): string {
   return `${m}:${String(s).padStart(2, '0')}`;
 }
 
-export function TrackRow({
+export const TrackRow = memo(function TrackRow({
   track,
   isActive,
   isPlaying,
@@ -34,7 +34,7 @@ export function TrackRow({
   return (
     <TouchableOpacity
       activeOpacity={0.75}
-      onPress={onPlay}
+      onPress={() => onPlay(track)}
       style={[styles.row, isActive && styles.activeRow]}
     >
       <GradientArt
@@ -58,19 +58,19 @@ export function TrackRow({
         </View>
       </View>
 
-      <TouchableOpacity hitSlop={8} onPress={onToggleFavorite} style={styles.iconBtn}>
+      <TouchableOpacity hitSlop={8} onPress={() => onToggleFavorite(track.id)} style={styles.iconBtn}>
         <Ionicons
           name={track.is_favorite ? 'heart' : 'heart-outline'}
           size={19}
           color={track.is_favorite ? colors.spotifyGreen : colors.textMuted}
         />
       </TouchableOpacity>
-      <TouchableOpacity hitSlop={8} onPress={onMorePress} style={styles.iconBtn}>
+      <TouchableOpacity hitSlop={8} onPress={() => onMorePress(track)} style={styles.iconBtn}>
         <Ionicons name="ellipsis-vertical" size={18} color={colors.textMuted} />
       </TouchableOpacity>
     </TouchableOpacity>
   );
-}
+});
 
 const styles = StyleSheet.create({
   row: {

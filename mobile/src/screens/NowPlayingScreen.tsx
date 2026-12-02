@@ -6,7 +6,7 @@ import { Modal, StyleSheet, Text, TouchableOpacity, View } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { GradientArt } from '../components/GradientArt';
 import { formatDuration } from '../components/TrackRow';
-import { useMusic } from '../state/MusicContext';
+import { useMusic, usePlaybackTime } from '../state/MusicContext';
 import { colors, pickPalette, radius, spacing, typography } from '../theme';
 import type { Track } from '../types';
 
@@ -25,8 +25,6 @@ export function NowPlayingScreen({
     currentTrack,
     isPlaying,
     isBuffering,
-    positionSec,
-    durationSec,
     shuffleOn,
     repeatMode,
     sleepMinutes,
@@ -39,6 +37,7 @@ export function NowPlayingScreen({
     cycleRepeat,
     toggleFavorite,
   } = useMusic();
+  const { positionSec, durationSec } = usePlaybackTime();
 
   const [seekingValue, setSeekingValue] = useState<number | null>(null);
 
