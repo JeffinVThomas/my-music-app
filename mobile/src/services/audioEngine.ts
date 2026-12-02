@@ -9,7 +9,7 @@ import {
 import Constants from 'expo-constants';
 import { Platform } from 'react-native';
 import type { Track } from '../types';
-import { ensureArtworkUris, getArtworkUriForTrack } from './artworkLoader';
+import { getArtworkUrlForTrack } from './artworkLoader';
 
 let playlistInstance: AudioPlaylist | null = null;
 let audioInitialized = false;
@@ -18,6 +18,20 @@ function canBindLockScreenService(): boolean {
   // Expo Go runs with __DEV__ === true and lacks the standalone foreground service
   if (__DEV__ || Constants.appOwnership === 'expo') return false;
   return true;
+}
+
+const LOCK_SCREEN_OPTIONS = {
+  showNextTrack: true,
+  showPreviousTrack: true,
+} as const;
+
+function buildMetadata(track: Track, includeArtwork: boolean) {
+  return {
+    title: track.title,
+    artist: track.artist || 'Music Vault',
+    albumTitle: track.album || 'My Library',
+    ...(includeArtwork ? { artworkUrl: getArtworkUrlForTrack(track.id) } : {}),
+  };
 }
 
 export async function ensureAudioPlaylist(): Promise<AudioPlaylist> {
@@ -32,7 +46,6 @@ export async function ensureAudioPlaylist(): Promise<AudioPlaylist> {
 
     if (Platform.OS === 'android' && supportsLockScreen) {
       await requestNotificationPermissionsAsync().catch(() => {});
-      void ensureArtworkUris();
     }
     audioInitialized = true;
   }
@@ -66,42 +79,36 @@ export async function loadPlaylistWindow(
 
   if (canBindLockScreenService()) {
     try {
-      const artworkUrl = await getArtworkUriForTrack(currentTrack.id);
       playlist.setActiveForLockScreen(
         true,
-        {
-          title: currentTrack.title,
-          artist: currentTrack.artist || 'Music Vault',
-          albumTitle: currentTrack.album || 'My Library',
-          artworkUrl,
-        },
-        {
-          showNextTrack: true,
-          showPreviousTrack: true,
-        }
+        buildMetadata(currentTrack, true),
+        LOCK_SCREEN_OPTIONS
       );
     } catch {
-      // Lock screen service requires standalone/dev build
+      try {
+        playlist.setActiveForLockScreen(
+          true,
+          buildMetadata(currentTrack, false),
+          LOCK_SCREEN_OPTIONS
+        );
+      } catch {
+        // Lock screen service unavailable
+      }
     }
   }
   return playlist;
 }
 
-export async function updateLockScreenTrack(
-  playlist: AudioPlaylist,
-  track: Track
-): Promise<void> {
+export function updateLockScreenTrack(playlist: AudioPlaylist, track: Track): void {
   if (!canBindLockScreenService()) return;
   try {
-    const artworkUrl = await getArtworkUriForTrack(track.id);
-    playlist.updateLockScreenMetadata({
-      title: track.title,
-      artist: track.artist || 'Music Vault',
-      albumTitle: track.album || 'My Library',
-      artworkUrl,
-    });
+    playlist.updateLockScreenMetadata(buildMetadata(track, true));
   } catch {
-    // Ignore outside standalone build
+    try {
+      playlist.updateLockScreenMetadata(buildMetadata(track, false));
+    } catch {
+      // Ignore outside standalone build
+    }
   }
 }
 
