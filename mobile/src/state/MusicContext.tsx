@@ -35,6 +35,7 @@ import {
   subscribePlaylistEvents,
   supportsNativeQueue,
   updateLockScreenTrack,
+  type RemoteSkipDirection,
 } from '../services/audioEngine';
 import { createRequestSequence } from '../services/requestSequence';
 import { createManualSkipGate, createPlaybackEventGuard } from '../services/playbackGuards';
@@ -205,6 +206,7 @@ export function MusicProvider({ children }: { children: React.ReactNode }) {
   const suppressTransitionRef = useRef(false);
   const onQueueEnded = useRef<(() => Promise<void>) | null>(null);
   const manualSkip = useRef(createManualSkipGate());
+  const onRemoteSkip = useRef<((direction: RemoteSkipDirection) => void) | null>(null);
   const playbackEvents = useRef(createPlaybackEventGuard());
 
   const tracksRef = useRef(tracks);
@@ -451,6 +453,9 @@ export function MusicProvider({ children }: { children: React.ReactNode }) {
         },
         (data) => {
           void handleTrackChanged(data);
+        },
+        (direction) => {
+          if (playlistRef.current === pl && currentTrackRef.current) onRemoteSkip.current?.(direction);
         }
       );
     },
@@ -551,15 +556,11 @@ export function MusicProvider({ children }: { children: React.ReactNode }) {
   }, [playTrack]);
   onQueueEnded.current = () => advanceQueue().catch((error) => showError('Could not advance playback', error));
 
-  const playNext = useCallback(async () => {
-    await manualSkip.current.run(advanceQueue).catch((error) => showError('Could not skip song', error));
-  }, [advanceQueue]);
-
   const previousTrack = useCallback(async () => {
     if (pendingPlayback.current !== null) return;
     const pl = playlistRef.current;
     if (!pl) return;
-    if (positionSecRef.current > 4) {
+    if (supportsNativeQueue && positionSecRef.current > 4) {
       await pl.seekTo(0);
       return;
     }
@@ -574,9 +575,20 @@ export function MusicProvider({ children }: { children: React.ReactNode }) {
     else await pl.seekTo(0);
   }, [playTrack]);
 
-  const playPrev = useCallback(async () => {
-    await manualSkip.current.run(previousTrack).catch((error) => showError('Could not skip song', error));
-  }, [previousTrack]);
+  const skipTrack = useCallback(async (direction: RemoteSkipDirection) => {
+    // Source lookup and native buffering are separate parts of a track switch.
+    if (pendingPlayback.current !== null || (!supportsNativeQueue && playlistRef.current?.isBuffering)) return;
+    await manualSkip.current.run(direction === 'next' ? advanceQueue : previousTrack)
+      .catch((error) => showError('Could not skip song', error));
+  }, [advanceQueue, previousTrack]);
+
+  const playNext = useCallback(() => skipTrack('next'), [skipTrack]);
+  const playPrev = useCallback(() => skipTrack('previous'), [skipTrack]);
+
+  useEffect(() => {
+    onRemoteSkip.current = (direction) => { void skipTrack(direction); };
+    return () => { onRemoteSkip.current = null; };
+  }, [skipTrack]);
 
   const signIn = useCallback(
     async (username: string, password: string) => {

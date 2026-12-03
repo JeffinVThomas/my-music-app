@@ -1,5 +1,9 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import { readFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
+import path from 'node:path';
+import remoteSkipPlugin from '../plugins/withAndroidRemoteSkip.cjs';
 import { createRequestSequence } from '../src/services/requestSequence.ts';
 import { createManualSkipGate, createPlaybackEventGuard, selectNativeWindow } from '../src/services/playbackGuards.ts';
 import { isCompleteFile, selectAutomaticEvictions } from '../src/services/cachePolicy.ts';
@@ -77,4 +81,50 @@ test('Android never exposes a second native media index', () => {
   assert.deepEqual(selectNativeWindow(songs, 1, false), { sources: ['selected'], index: 0 });
   assert.deepEqual(selectNativeWindow(songs, 1, true), { sources: songs, index: 1 });
   assert.deepEqual(selectNativeWindow([], 6, false), { sources: [], index: 0 });
+});
+
+test('Next and Previous share a gate and a rejected switch releases it', async () => {
+  let now = 0;
+  let releaseNext;
+  const calls = [];
+  const gate = createManualSkipGate(400, () => now);
+  const next = gate.run(async () => {
+    calls.push('next');
+    await new Promise((resolve) => { releaseNext = resolve; });
+    throw Error('track unavailable');
+  });
+  const rejected = assert.rejects(next, /track unavailable/);
+
+  now = 500;
+  await gate.run(async () => { calls.push('previous'); });
+  assert.deepEqual(calls, ['next']);
+
+  releaseNext();
+  await rejected;
+  await gate.run(async () => { calls.push('previous'); });
+  assert.deepEqual(calls, ['next', 'previous']);
+});
+
+test('Android prebuild reroutes both native skip buttons without changing Expo playlist methods', () => {
+  const require = createRequire(import.meta.url);
+  const root = path.dirname(require.resolve('expo-audio/package.json'));
+  const native = path.join(root, 'android/src/main/java/expo/modules/audio');
+  const playlist = remoteSkipPlugin.patchAndroidPlaylist(readFileSync(path.join(native, 'AudioPlaylist.kt'), 'utf8'));
+  assert.match(playlist, /override fun nextTrack\(\) \{\s*requestRemoteSkip\("next"\)/);
+  assert.match(playlist, /override fun previousTrack\(\) \{\s*requestRemoteSkip\("previous"\)/);
+  assert.match(playlist, /emit\("musicVaultRemoteSkip", mapOf\("direction" to direction\)\)/);
+  assert.match(playlist, /fun next\(\) \{\s*if \(ref.hasNextMediaItem\(\)\)/);
+  assert.equal(remoteSkipPlugin.patchAndroidPlaylist(playlist), playlist);
+
+  const controls = remoteSkipPlugin.patchAndroidControls(readFileSync(path.join(native, 'service/AudioControlsService.kt'), 'utf8'));
+  for (const [method, target] of [
+    ['seekToNext', 'nextTrack'], ['seekToNextMediaItem', 'nextTrack'],
+    ['seekToPrevious', 'previousTrack'], ['seekToPreviousMediaItem', 'previousTrack'],
+  ]) {
+    assert.ok(controls.includes('override fun ' + method + '() {'));
+    assert.ok(controls.includes('playable.' + target + '() else super.' + method + '()'));
+  }
+  assert.equal(remoteSkipPlugin.patchAndroidControls(controls), controls);
+  assert.throws(() => remoteSkipPlugin.patchAndroidPlaylist('changed upstream API'), /expo-audio changed/);
+  assert.throws(() => remoteSkipPlugin.patchAndroidControls('changed upstream API'), /expo-audio changed/);
 });

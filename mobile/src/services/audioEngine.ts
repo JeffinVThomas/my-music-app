@@ -27,8 +27,8 @@ function canBindLockScreenService(): boolean {
 // Keep Android on one native media item; the app manages Next and Previous itself.
 export const supportsNativeQueue = Platform.OS !== 'android';
 const LOCK_SCREEN_OPTIONS = {
-  showNextTrack: supportsNativeQueue,
-  showPreviousTrack: supportsNativeQueue,
+  showNextTrack: true,
+  showPreviousTrack: true,
 };
 
 function buildMetadata(track: Track, includeArtwork: boolean) {
@@ -135,15 +135,32 @@ export function clearLockScreen(playlist: AudioPlaylist | null): void {
   }
 }
 
+export type RemoteSkipDirection = "next" | "previous";
+
+type AndroidRemoteSkipEmitter = {
+  addListener(
+    event: "musicVaultRemoteSkip",
+    listener: (event: { direction: RemoteSkipDirection }) => void
+  ): { remove(): void };
+};
+
 export function subscribePlaylistEvents(
   playlist: AudioPlaylist,
   onStatus: (status: AudioPlaylistStatus) => void,
-  onTrackChanged: (data: { previousIndex: number; currentIndex: number }) => void
+  onTrackChanged: (data: { previousIndex: number; currentIndex: number }) => void,
+  onRemoteSkip: (direction: RemoteSkipDirection) => void
 ): () => void {
   const statusSub = playlist.addListener('playlistStatusUpdate', onStatus);
   const trackSub = playlist.addListener('trackChanged', onTrackChanged);
+  // The Android config plugin adds this event to the playlist's native shared object.
+  const remoteSub = !supportsNativeQueue && canBindLockScreenService()
+    ? (playlist as AudioPlaylist & AndroidRemoteSkipEmitter).addListener('musicVaultRemoteSkip', ({ direction }) => {
+      if (direction === 'next' || direction === 'previous') onRemoteSkip(direction);
+    })
+    : undefined;
   return () => {
     statusSub.remove();
     trackSub.remove();
+    remoteSub?.remove();
   };
 }

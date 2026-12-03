@@ -28,6 +28,7 @@
           "recordAudioAndroid": false
         }
       ],
+      "./plugins/withAndroidRemoteSkip.cjs",
       "expo-secure-store",
       "expo-asset"
     ],
