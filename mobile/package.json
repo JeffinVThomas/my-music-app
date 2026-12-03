@@ -31,5 +31,12 @@
     "ios": "expo start --ios",
     "web": "expo start --web"
   },
+  "expo": {
+    "autolinking": {
+      "android": {
+        "buildFromSource": ["expo-audio"]
+      }
+    }
+  },
   "private": true
 }

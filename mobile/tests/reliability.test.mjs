@@ -106,6 +106,8 @@ test('Next and Previous share a gate and a rejected switch releases it', async (
 });
 
 test('Android prebuild reroutes both native skip buttons without changing Expo playlist methods', () => {
+  const mobilePackage = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
+  assert.ok(mobilePackage.expo.autolinking.android.buildFromSource.includes('expo-audio'));
   const require = createRequire(import.meta.url);
   const root = path.dirname(require.resolve('expo-audio/package.json'));
   const native = path.join(root, 'android/src/main/java/expo/modules/audio');

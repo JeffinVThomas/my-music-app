@@ -107,7 +107,7 @@ jobs:
           export ANDROID_KEYSTORE_PATH="$RUNNER_TEMP/music-vault-release.keystore"
           chmod +x gradlew
           ./gradlew assembleRelease --no-daemon
-      - name: Verify APK signature
+      - name: Verify APK signature and native skip controls
         run: |
           set -euo pipefail
           apksigner="$(find "$ANDROID_HOME/build-tools" -type f -name apksigner | sort -V | tail -n 1)"
@@ -117,6 +117,10 @@ jobs:
           test "${#apks[@]}" -gt 0
           for apk in "${apks[@]}"; do
             "$apksigner" verify --print-certs "$apk"
+            if ! unzip -p "$apk" 'classes*.dex' | LC_ALL=C grep -aF 'musicVaultRemoteSkip' >/dev/null; then
+              echo "::error::Android skip bridge missing from APK bytecode: $apk"
+              exit 1
+            fi
           done
       - name: Remove temporary signing key
         if: always()
