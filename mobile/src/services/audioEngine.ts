@@ -9,9 +9,11 @@ import {
 import Constants from 'expo-constants';
 import { Platform } from 'react-native';
 import type { Track } from '../types';
+import { selectNativeWindow } from './playbackGuards';
 import { getArtworkUrlForTrack } from './artworkLoader';
 
 let playlistInstance: AudioPlaylist | null = null;
+let lockScreenPlaylist: AudioPlaylist | null = null;
 let audioInitialized = false;
 let initialization: Promise<void> | null = null;
 
@@ -21,10 +23,13 @@ function canBindLockScreenService(): boolean {
   return true;
 }
 
+// Media3 can crash if a controller receives a new playlist index before its timeline.
+// Keep Android on one native media item; the app manages Next and Previous itself.
+export const supportsNativeQueue = Platform.OS !== 'android';
 const LOCK_SCREEN_OPTIONS = {
-  showNextTrack: true,
-  showPreviousTrack: true,
-} as const;
+  showNextTrack: supportsNativeQueue,
+  showPreviousTrack: supportsNativeQueue,
+};
 
 function buildMetadata(track: Track, includeArtwork: boolean) {
   return {
@@ -74,22 +79,22 @@ export async function loadPlaylistWindow(
 ): Promise<AudioPlaylist | null> {
   const playlist = await ensureAudioPlaylist();
   if (!shouldApply()) return null;
+  const window = selectNativeWindow(sources, startIndex, supportsNativeQueue);
   playlist.clear();
-  for (const source of sources) {
-    playlist.add(source);
-  }
+  for (const source of window.sources) playlist.add(source);
   playlist.loop = loopSingle ? 'single' : 'none';
-  if (sources.length > 0) {
-    playlist.skipTo(Math.max(0, Math.min(startIndex, sources.length - 1)));
-  }
+  if (window.index > 0) playlist.skipTo(window.index);
 
-  if (canBindLockScreenService()) {
+  if (canBindLockScreenService() && lockScreenPlaylist === playlist) {
+    updateLockScreenTrack(playlist, currentTrack);
+  } else if (canBindLockScreenService()) {
     try {
       playlist.setActiveForLockScreen(
         true,
         buildMetadata(currentTrack, true),
         LOCK_SCREEN_OPTIONS
       );
+      lockScreenPlaylist = playlist;
     } catch {
       try {
         playlist.setActiveForLockScreen(
@@ -97,12 +102,13 @@ export async function loadPlaylistWindow(
           buildMetadata(currentTrack, false),
           LOCK_SCREEN_OPTIONS
         );
+        lockScreenPlaylist = playlist;
       } catch {
         // Lock screen service unavailable
       }
     }
   }
-  if (sources.length > 0) playlist.play();
+  if (window.sources.length > 0) playlist.play();
   return playlist;
 }
 
@@ -121,6 +127,7 @@ export function updateLockScreenTrack(playlist: AudioPlaylist, track: Track): vo
 
 export function clearLockScreen(playlist: AudioPlaylist | null): void {
   if (!playlist || !canBindLockScreenService()) return;
+  if (lockScreenPlaylist === playlist) lockScreenPlaylist = null;
   try {
     playlist.clearLockScreenControls();
   } catch {

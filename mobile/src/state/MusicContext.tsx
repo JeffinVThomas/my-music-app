@@ -33,9 +33,11 @@ import {
   clearLockScreen,
   loadPlaylistWindow,
   subscribePlaylistEvents,
+  supportsNativeQueue,
   updateLockScreenTrack,
 } from '../services/audioEngine';
 import { createRequestSequence } from '../services/requestSequence';
+import { createManualSkipGate, createPlaybackEventGuard } from '../services/playbackGuards';
 import { clearSession, loadSession, saveSession, type StoredSession } from '../services/authStorage';
 import {
   cacheTrack,
@@ -202,13 +204,14 @@ export function MusicProvider({ children }: { children: React.ReactNode }) {
   const windowTracksRef = useRef<Track[]>([]);
   const suppressTransitionRef = useRef(false);
   const onQueueEnded = useRef<(() => Promise<void>) | null>(null);
+  const manualSkip = useRef(createManualSkipGate());
+  const playbackEvents = useRef(createPlaybackEventGuard());
 
   const tracksRef = useRef(tracks);
   tracksRef.current = tracks;
   const queueRef = useRef(queue);
   queueRef.current = queue;
   const currentTrackRef = useRef(currentTrack);
-  currentTrackRef.current = currentTrack;
   const shuffleRef = useRef(shuffleOn);
   shuffleRef.current = shuffleOn;
   const repeatRef = useRef(repeatMode);
@@ -292,6 +295,8 @@ export function MusicProvider({ children }: { children: React.ReactNode }) {
 
   const resetPlayback = useCallback(() => {
     playRequest.current.next();
+    manualSkip.current.reset();
+    playbackEvents.current.reset();
     pendingPlayback.current = null;
     windowTracksRef.current = [];
     queueRef.current = [];
@@ -361,9 +366,9 @@ export function MusicProvider({ children }: { children: React.ReactNode }) {
       .catch(() => {});
   }, [refreshCacheStats]);
 
-    const handleTrackChanged = useCallback(
+  const handleTrackChanged = useCallback(
     async ({ currentIndex }: { previousIndex: number; currentIndex: number }) => {
-      if (suppressTransitionRef.current || pendingPlayback.current !== null) return;
+      if (!supportsNativeQueue || suppressTransitionRef.current || pendingPlayback.current !== null) return;
       const pl = playlistRef.current;
       const session = sessionRef.current;
       if (!pl || !session || pl.currentIndex !== currentIndex) return;
@@ -376,6 +381,7 @@ export function MusicProvider({ children }: { children: React.ReactNode }) {
         ?? tracksRef.current.find((track) => track.id === sourceId);
       if (!nextTrack) return;
 
+      playbackEvents.current.reset();
       currentTrackRef.current = nextTrack;
       setCurrentTrack(nextTrack);
       setPositionSec(0);
@@ -423,18 +429,23 @@ export function MusicProvider({ children }: { children: React.ReactNode }) {
       unsubRef.current = subscribePlaylistEvents(
         pl,
         (status) => {
-          if (pendingPlayback.current !== null) return;
+          if (pendingPlayback.current !== null || playlistRef.current !== pl || !currentTrackRef.current) return;
+          if (status.currentIndex !== pl.currentIndex || pl.sources[pl.currentIndex]?.name !== currentTrackRef.current.id) return;
           if ('error' in status && status.error) {
             setIsBuffering(false);
             setIsPlaying(false);
-            Alert.alert('Playback failed', 'Try the song again or choose an offline download.');
+            if (playbackEvents.current.claimError()) {
+              Alert.alert('Playback failed', 'Try the song again or choose an offline download.');
+            }
             return;
           }
           setIsPlaying(status.playing);
           setIsBuffering(status.isBuffering);
           setPositionSec(status.currentTime || 0);
           if (status.duration > 0) setDurationSec(status.duration);
-          if (status.didJustFinish && repeatRef.current !== 'one' && status.currentIndex >= status.trackCount - 1) {
+          if (status.didJustFinish && !status.playing && repeatRef.current !== 'one'
+              && pl.trackCount > 0 && status.currentIndex === pl.trackCount - 1
+              && playbackEvents.current.claimEnd(status.currentTime, pl.currentTime, status.duration)) {
             void onQueueEnded.current?.();
           }
         },
@@ -476,6 +487,7 @@ export function MusicProvider({ children }: { children: React.ReactNode }) {
         playlistRef.current = pl;
         queueRef.current = activeQueue;
         setQueue(activeQueue);
+        playbackEvents.current.reset();
         currentTrackRef.current = track;
         setCurrentTrack(track);
         setPositionSec(0);
@@ -487,6 +499,7 @@ export function MusicProvider({ children }: { children: React.ReactNode }) {
         setIsBuffering(pl.isBuffering);
 
         if (current.isRemote) autoCache(owner, track, current.uri);
+        if (!supportsNativeQueue) return;
 
         // Resolve forward first in parallel with previous. Neither delays the selected song.
         const addNeighbor = async (direction: -1 | 1) => {
@@ -522,9 +535,10 @@ export function MusicProvider({ children }: { children: React.ReactNode }) {
     [resolveSource, attachPlaylistListeners, autoCache]
   );
 
-  const playNext = useCallback(async () => {
+  const advanceQueue = useCallback(async () => {
+    if (pendingPlayback.current !== null) return;
     const pl = playlistRef.current;
-    if (pendingPlayback.current === null && pl && pl.currentIndex + 1 < pl.trackCount) {
+    if (supportsNativeQueue && pl && pl.currentIndex + 1 < pl.trackCount) {
       pl.next();
       return;
     }
@@ -535,16 +549,21 @@ export function MusicProvider({ children }: { children: React.ReactNode }) {
     if (next) await playTrack(next, activeQueue);
     else if (repeatRef.current === 'all') await playTrack(current, activeQueue);
   }, [playTrack]);
-  onQueueEnded.current = playNext;
+  onQueueEnded.current = () => advanceQueue().catch((error) => showError('Could not advance playback', error));
 
-  const playPrev = useCallback(async () => {
+  const playNext = useCallback(async () => {
+    await manualSkip.current.run(advanceQueue).catch((error) => showError('Could not skip song', error));
+  }, [advanceQueue]);
+
+  const previousTrack = useCallback(async () => {
+    if (pendingPlayback.current !== null) return;
     const pl = playlistRef.current;
     if (!pl) return;
     if (positionSecRef.current > 4) {
       await pl.seekTo(0);
       return;
     }
-    if (pendingPlayback.current === null && pl.currentIndex > 0) {
+    if (supportsNativeQueue && pl.currentIndex > 0) {
       pl.previous();
       return;
     }
@@ -554,6 +573,10 @@ export function MusicProvider({ children }: { children: React.ReactNode }) {
     if (previous) await playTrack(previous, activeQueue);
     else await pl.seekTo(0);
   }, [playTrack]);
+
+  const playPrev = useCallback(async () => {
+    await manualSkip.current.run(previousTrack).catch((error) => showError('Could not skip song', error));
+  }, [previousTrack]);
 
   const signIn = useCallback(
     async (username: string, password: string) => {
