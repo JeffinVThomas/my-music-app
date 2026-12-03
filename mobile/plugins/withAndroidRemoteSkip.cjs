@@ -15,7 +15,6 @@ const replacement = `  // Music Vault remote skip: the app owns the queue, not t
   private var lastRemoteSkipMs: Long? = null
 
   private fun requestRemoteSkip(direction: String) {
-    if (ref.playbackState == Player.STATE_BUFFERING) return
     val now = android.os.SystemClock.elapsedRealtime()
     if (lastRemoteSkipMs?.let { now - it < 400L } == true) return
     lastRemoteSkipMs = now
@@ -67,7 +66,25 @@ function patchAndroidPlaylist(source) {
 }
 
 function patchAndroidControls(source) {
-  return patch(source, originalService, patchedService, 'AudioControlsService.kt');
+  const routed = patch(source, originalService, patchedService, 'AudioControlsService.kt');
+  const builder = '        val commands = super.getAvailableCommands().buildUpon()';
+  const advertised = `${builder}
+        if (playable is expo.modules.audio.AudioPlaylist) {
+          if (options?.showNextTrack == true) {
+            commands.add(Player.COMMAND_SEEK_TO_NEXT)
+            commands.add(Player.COMMAND_SEEK_TO_NEXT_MEDIA_ITEM)
+          }
+          if (options?.showPreviousTrack == true) {
+            commands.add(Player.COMMAND_SEEK_TO_PREVIOUS)
+            commands.add(Player.COMMAND_SEEK_TO_PREVIOUS_MEDIA_ITEM)
+          }
+        }`;
+  const commands = patch(routed, builder, advertised, 'AudioControlsService.kt');
+  const marker = '      override fun getSeekForwardIncrement()';
+  return patch(commands, marker, `      override fun isCommandAvailable(command: Int): Boolean =
+        getAvailableCommands().contains(command)
+
+${marker}`, 'AudioControlsService.kt');
 }
 
 module.exports = function withAndroidRemoteSkip(config) {

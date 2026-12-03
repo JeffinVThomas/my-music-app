@@ -540,6 +540,21 @@ export function MusicProvider({ children }: { children: React.ReactNode }) {
     [resolveSource, attachPlaylistListeners, autoCache]
   );
 
+  const nextQueue = queue.length ? queue : tracks;
+  const preparedNext = useMemo(() => {
+    if (supportsNativeQueue || !currentTrack) return null;
+    return pickAdjacentTrack(currentTrack, nextQueue, 1, shuffleOn, repeatMode);
+  }, [currentTrack, nextQueue, shuffleOn, repeatMode]);
+
+  useEffect(() => {
+    if (!preparedNext || !user || !token) return;
+    const owner = accountScope(user);
+    void cacheTrack(owner, preparedNext, async () => {
+      const { url } = await getStreamUrlRequest(token, preparedNext.b2_key);
+      return url;
+    }, false).then((uri) => uri ? refreshCacheStats(owner) : undefined).catch(() => {});
+  }, [preparedNext, user, token, refreshCacheStats]);
+
   const advanceQueue = useCallback(async () => {
     if (pendingPlayback.current !== null) return;
     const pl = playlistRef.current;
@@ -550,10 +565,13 @@ export function MusicProvider({ children }: { children: React.ReactNode }) {
     const activeQueue = queueRef.current.length > 0 ? queueRef.current : tracksRef.current;
     const current = currentTrackRef.current;
     if (!current) return;
-    const next = pickAdjacentTrack(current, activeQueue, 1, shuffleRef.current, repeatRef.current);
+    const next = preparedNext && current === currentTrack && activeQueue === nextQueue
+      && shuffleOn === shuffleRef.current && repeatMode === repeatRef.current
+      ? preparedNext
+      : pickAdjacentTrack(current, activeQueue, 1, shuffleRef.current, repeatRef.current);
     if (next) await playTrack(next, activeQueue);
     else if (repeatRef.current === 'all') await playTrack(current, activeQueue);
-  }, [playTrack]);
+  }, [playTrack, preparedNext, currentTrack, nextQueue, shuffleOn, repeatMode]);
   onQueueEnded.current = () => advanceQueue().catch((error) => showError('Could not advance playback', error));
 
   const previousTrack = useCallback(async () => {
@@ -576,8 +594,7 @@ export function MusicProvider({ children }: { children: React.ReactNode }) {
   }, [playTrack]);
 
   const skipTrack = useCallback(async (direction: RemoteSkipDirection) => {
-    // Source lookup and native buffering are separate parts of a track switch.
-    if (pendingPlayback.current !== null || (!supportsNativeQueue && playlistRef.current?.isBuffering)) return;
+    if (pendingPlayback.current !== null) return;
     await manualSkip.current.run(direction === 'next' ? advanceQueue : previousTrack)
       .catch((error) => showError('Could not skip song', error));
   }, [advanceQueue, previousTrack]);
