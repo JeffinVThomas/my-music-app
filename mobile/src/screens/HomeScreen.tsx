@@ -93,7 +93,11 @@ export function HomeScreen({ onSelectTrackActions }: HomeScreenProps) {
 
   const handleShufflePlay = (list: Track[]) => {
     if (list.length === 0) return;
-    const shuffled = [...list].sort(() => Math.random() - 0.5);
+    const shuffled = [...list];
+    for (let index = shuffled.length - 1; index > 0; index--) {
+      const swap = Math.floor(Math.random() * (index + 1));
+      [shuffled[index], shuffled[swap]] = [shuffled[swap], shuffled[index]];
+    }
     void playTrack(shuffled[0], shuffled);
   };
 
@@ -129,7 +133,7 @@ export function HomeScreen({ onSelectTrackActions }: HomeScreenProps) {
         <TextInput
           value={query}
           onChangeText={setQuery}
-          placeholder="Search 667 songs, artists..."
+          placeholder="Search songs and artists…"
           placeholderTextColor={colors.textMuted}
           style={[sharedStyles.input, styles.searchBox]}
         />

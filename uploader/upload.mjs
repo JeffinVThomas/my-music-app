@@ -3,6 +3,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import {
   ListObjectsV2Command,
   PutObjectCommand,
@@ -23,7 +24,7 @@ const isDryRun = process.argv.includes('--dry-run');
 
 function loadConfig() {
   const songsDir = process.env.SONGS_DIR || 'D:\\My Songs';
-  const concurrency = Math.max(1, Math.min(8, Number(process.env.CONCURRENCY) || 4));
+  const concurrency = Math.max(1, Math.min(8, Math.floor(Number(process.env.CONCURRENCY) || 4)));
   const endpoint = (process.env.B2_ENDPOINT || '').trim();
   const region = (process.env.B2_REGION || '').trim();
   const bucket = (process.env.B2_BUCKET || '').trim();
@@ -115,7 +116,7 @@ async function listAudioFiles(dir) {
       files.push({ fullPath, fileName: entry.name, ext });
     }
   }
-  return files.sort((a, b) => a.fileName.localeCompare(b.fileName));
+  return files.sort((a, b) => a.fileName.localeCompare(b.fileName) || a.fullPath.localeCompare(b.fullPath));
 }
 
 async function extractTrackInfo(file) {
@@ -213,106 +214,120 @@ async function uploadWithRetry(s3, bucket, filePath, track, maxAttempts = 3) {
 }
 
 async function saveManifest(manifestPath, tracks) {
-  const sorted = [...tracks].sort((a, b) => a.title.localeCompare(b.title));
-  await fsp.writeFile(manifestPath, JSON.stringify(sorted, null, 2), 'utf8');
+  const sorted = [...tracks].sort((a, b) => a.title.localeCompare(b.title) || a.id.localeCompare(b.id));
+  const temporary = `${manifestPath}.${crypto.randomUUID()}.tmp`;
+  try {
+    await fsp.writeFile(temporary, JSON.stringify(sorted, null, 2), { encoding: 'utf8', flag: 'wx' });
+    await fsp.rename(temporary, manifestPath);
+  } finally {
+    await fsp.rm(temporary, { force: true }).catch(() => {});
+  }
+}
+
+async function runWorkers(items, concurrency, process) {
+  let nextIndex = 0;
+  await Promise.all(Array.from(
+    { length: Math.min(concurrency, items.length) },
+    async () => {
+      while (nextIndex < items.length) {
+        const i = nextIndex++;
+        await process(items[i], i);
+      }
+    }
+  ));
+}
+
+function keysByContentId(existing) {
+  const byId = new Map();
+  for (const [key, size] of [...existing].sort(([a], [b]) => a.localeCompare(b))) {
+    const id = /-([a-f0-9]{12})\.[^.\/]+$/.exec(key)?.[1];
+    if (!id) continue;
+    const entries = byId.get(id) || [];
+    entries.push({ key, size });
+    byId.set(id, entries);
+  }
+  return byId;
 }
 
 async function main() {
   const config = loadConfig();
-  const manifestPath = path.resolve('manifest.json');
-
-  if (!fs.existsSync(config.songsDir)) {
-    throw new Error(`Songs folder not found: ${config.songsDir}`);
-  }
-
-  console.log(`Scanning "${config.songsDir}"...`);
+  const manifestPath = fileURLToPath(new URL(isDryRun ? './manifest.preview.json' : './manifest.json', import.meta.url));
+  const logPath = fileURLToPath(new URL(isDryRun ? './upload-preview-errors.log' : './upload-errors.log', import.meta.url));
   const audioFiles = await listAudioFiles(config.songsDir);
-  console.log(`Found ${audioFiles.length} audio files.`);
+  console.log(`Found ${audioFiles.length} audio file(s).`);
 
-  const s3 = isDryRun ? null : createB2Client(config);
-  const existingKeys = isDryRun ? new Map() : await listExistingB2Keys(s3, config.bucket);
-  if (!isDryRun) {
-    console.log(`Found ${existingKeys.size} existing objects in b2://${config.bucket}/tracks/`);
+  const errors = [];
+  function recordError(file, err) {
+    const msg = err?.message || String(err);
+    errors.push({ file: file.fileName, error: msg });
+    console.error(`FAILED: ${file.fileName} - ${msg}`);
   }
 
-  const results = [];
-  const errors = [];
-  let uploadedCount = 0;
-  let skippedCount = 0;
-  let processedCount = 0;
-  let nextIndex = 0;
+  const scanned = new Array(audioFiles.length);
+  await runWorkers(audioFiles, config.concurrency, async (file, i) => {
+    try {
+      scanned[i] = { file, track: await extractTrackInfo(file) };
+    } catch (error) {
+      recordError(file, error);
+    }
+  });
 
-  async function worker() {
-    while (true) {
-      const idx = nextIndex++;
-      if (idx >= audioFiles.length) return;
-
-      const file = audioFiles[idx];
-      try {
-        const track = await extractTrackInfo(file);
-
-        if (isDryRun) {
-          results.push(track);
-        } else {
-          const remoteSize = existingKeys.get(track.b2_key);
-          if (remoteSize === track.file_size) {
-            skippedCount++;
-          } else {
-            await uploadWithRetry(s3, config.bucket, file.fullPath, track);
-            uploadedCount++;
-            const sizeMb = (track.file_size / (1024 * 1024)).toFixed(2);
-            console.log(
-              `[${processedCount + 1}/${audioFiles.length}] Uploaded: ${track.title} (${sizeMb} MB)`
-            );
-          }
-          results.push(track);
-        }
-      } catch (err) {
-        const msg = err?.message || String(err);
-        errors.push({ file: file.fileName, error: msg });
-        console.error(`[${processedCount + 1}/${audioFiles.length}] FAILED: ${file.fileName} — ${msg}`);
-      }
-
-      processedCount++;
-      if (processedCount % 25 === 0 || processedCount === audioFiles.length) {
-        console.log(
-          `Progress: ${processedCount}/${audioFiles.length}` +
-            (isDryRun ? '' : ` | uploaded: ${uploadedCount}, skipped: ${skippedCount}, errors: ${errors.length}`)
-        );
-        if (!isDryRun && results.length > 0) {
-          await saveManifest(manifestPath, results);
-        }
-      }
+  // Retain the first stable filename for duplicate copies. Use an existing B2
+  // key for renamed copies so the Neon catalog can keep its original identity.
+  const byId = new Map();
+  for (const entry of scanned) {
+    if (!entry) continue;
+    const { file, track } = entry;
+    const previous = byId.get(track.id);
+    if (!previous) byId.set(track.id, entry);
+    else if (previous.track.file_size !== track.file_size) {
+      recordError(file, new Error('Identical short content ID found with different size; review both files.'));
     }
   }
-
-  const workers = Array.from({ length: config.concurrency }, () => worker());
-  await Promise.all(workers);
-
-  await saveManifest(manifestPath, results);
-
-  if (errors.length > 0) {
-    await fsp.writeFile('upload-errors.log', JSON.stringify(errors, null, 2), 'utf8');
+  function failIfErrors() {
+    if (!errors.length) return;
+    throw new Error(`${errors.length} file error(s); previous manifest was kept. See ${logPath}.`);
   }
-
-  console.log('\n--- Summary ---');
-  console.log(`Total scanned: ${audioFiles.length}`);
-  if (isDryRun) {
-    console.log(`Dry run complete. Preview saved to ${manifestPath}`);
-    console.log('Sample entries:');
-    console.log(JSON.stringify(results.slice(0, 3), null, 2));
-  } else {
-    console.log(`Uploaded: ${uploadedCount}`);
-    console.log(`Skipped (already in B2): ${skippedCount}`);
-    console.log(`Errors: ${errors.length}`);
-    console.log(`Manifest saved to: ${manifestPath}`);
+  const unique = [...byId.values()];
+  let uploaded = 0;
+  let skipped = 0;
+  try {
+    failIfErrors();
+    if (!isDryRun) {
+      const s3 = createB2Client(config);
+      const existing = await listExistingB2Keys(s3, config.bucket);
+      const known = keysByContentId(existing);
+      await runWorkers(unique, config.concurrency, async ({ file, track }) => {
+        try {
+          const sameContent = known.get(track.id)?.find((object) => object.size === track.file_size);
+          if (existing.get(track.b2_key) === track.file_size) {
+            skipped++;
+          } else if (sameContent) {
+            track.b2_key = sameContent.key;
+            skipped++;
+          } else {
+            await uploadWithRetry(s3, config.bucket, file.fullPath, track);
+            uploaded++;
+          }
+        } catch (error) {
+          recordError(file, error);
+        }
+      });
+    }
+    failIfErrors();
+    const tracks = unique.map(({ track }) => track);
+    await saveManifest(manifestPath, tracks);
+    console.log(`Manifest: ${manifestPath}`);
+    console.log(`Unique tracks: ${tracks.length}; duplicate files skipped: ${audioFiles.length - tracks.length}.`);
+    if (!isDryRun) console.log(`Uploaded: ${uploaded}; already in B2: ${skipped}.`);
+  } finally {
     if (errors.length > 0) {
-      console.log('See upload-errors.log and re-run "npm run upload" to retry failed files.');
+      await fsp.writeFile(logPath, JSON.stringify(errors, null, 2), 'utf8');
     }
   }
 }
 
 main().catch((err) => {
-  console.error('\nFatal error:', err.message);
-  process.exit(1);
+  console.error('Upload stopped:', err.message);
+  process.exitCode = 1;
 });

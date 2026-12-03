@@ -1,41 +1,47 @@
 import { NextRequest } from 'next/server';
-import { deleteTrackObject } from '@/lib/b2';
-import { bumpCatalogVersion, getSql } from '@/lib/db';
+import { getSql, isTrackId } from '@/lib/db';
 import { corsOptions, jsonError, jsonOk, withAdmin } from '@/lib/http';
+import { finishTrackDeletion } from '@/lib/storageRecovery';
 
 export const OPTIONS = corsOptions;
+type Deletion = { id: string; b2_key: string; catalogVersion: number };
 
-export async function DELETE(
-  req: NextRequest,
-  context: { params: Promise<{ id: string }> }
-) {
+export async function DELETE(req: NextRequest, { params }: { params: Promise<{ id: string }> }) {
   return withAdmin(req, async () => {
-    const { id } = await context.params;
-    if (!id) {
-      return jsonError('Track id is required', 400);
-    }
+    const { id } = await params;
+    if (!isTrackId(id)) return jsonError('Invalid track id');
 
     const sql = getSql();
-    const rows = (await sql`
-      SELECT id, b2_key
-      FROM tracks
-      WHERE id = ${id}
-      LIMIT 1
-    `) as Array<{ id: string; b2_key: string }>;
-
-    const track = rows[0];
+    const changed = await sql`
+      WITH marked AS (
+        UPDATE tracks SET deletion_pending = true
+        WHERE id = ${id} AND NOT deletion_pending RETURNING id, b2_key
+      ), version AS (
+        UPDATE library_meta SET catalog_version = catalog_version + 1, updated_at = NOW()
+        WHERE id = 1 AND EXISTS (SELECT FROM marked) RETURNING catalog_version
+      )
+      SELECT marked.*, version.catalog_version AS "catalogVersion" FROM marked CROSS JOIN version
+    ` as Deletion[];
+    let [track] = changed;
     if (!track) {
-      return jsonError('Track not found', 404);
+      const [pending] = await sql`
+        SELECT t.id, t.b2_key, m.catalog_version AS "catalogVersion"
+        FROM tracks t CROSS JOIN library_meta m
+        WHERE t.id = ${id} AND t.deletion_pending AND m.id = 1
+      ` as Deletion[];
+      if (!pending) return jsonError('Track not found', 404);
+      track = pending;
     }
 
-    await deleteTrackObject(track.b2_key);
-
-    await sql`
-      DELETE FROM tracks
-      WHERE id = ${id}
-    `;
-
-    const catalogVersion = await bumpCatalogVersion(sql);
-    return jsonOk({ deleted: true, id, catalogVersion });
+    let storageCleanupPending = false;
+    try {
+      await finishTrackDeletion(sql, track);
+    } catch (err) {
+      storageCleanupPending = true;
+      console.error('Music Vault track delete cleanup pending', err instanceof Error ? err.name : 'UnknownError');
+    }
+    // The catalog already excludes the song. Cleanup can be retried without restoring the row.
+    return jsonOk({ deleted: true, id, catalogVersion: track.catalogVersion, storageCleanupPending },
+      storageCleanupPending ? 202 : 200);
   });
 }

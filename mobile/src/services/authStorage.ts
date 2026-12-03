@@ -4,7 +4,7 @@ import type { User } from '../types';
 const AUTH_STORAGE_KEY = 'music_vault_session_v1';
 
 export interface StoredSession {
-  token: string;
+  token: string | null;
   user: User;
 }
 
@@ -17,7 +17,7 @@ export async function loadSession(): Promise<StoredSession | null> {
   if (!raw) return null;
   try {
     const parsed = JSON.parse(raw) as StoredSession;
-    if (parsed?.token && parsed?.user?.username) {
+    if (Number.isInteger(parsed?.user?.id) && !!parsed?.user?.username && (typeof parsed.token === 'string' || parsed.token === null)) {
       return parsed;
     }
     return null;

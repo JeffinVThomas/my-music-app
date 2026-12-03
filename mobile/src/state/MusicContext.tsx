@@ -1,4 +1,6 @@
 import type { AudioPlaylist } from 'expo-audio';
+import { Alert, AppState } from 'react-native';
+import { API_BASE_URL } from '../config/api';
 import * as DocumentPicker from 'expo-document-picker';
 import { File, UploadType } from 'expo-file-system';
 import React, {
@@ -12,6 +14,7 @@ import React, {
 } from 'react';
 import {
   addTrackToPlaylistRequest,
+  ApiResponseError,
   createPlaylistRequest,
   deletePlaylistRequest,
   deleteTrackRequest,
@@ -20,6 +23,8 @@ import {
   getStreamUrlRequest,
   getUploadUrlRequest,
   loginRequest,
+  logoutRequest,
+  onUnauthorized,
   registerTrackRequest,
   removeTrackFromPlaylistRequest,
   toggleFavoriteRequest,
@@ -30,9 +35,11 @@ import {
   subscribePlaylistEvents,
   updateLockScreenTrack,
 } from '../services/audioEngine';
-import { clearSession, loadSession, saveSession } from '../services/authStorage';
+import { createRequestSequence } from '../services/requestSequence';
+import { clearSession, loadSession, saveSession, type StoredSession } from '../services/authStorage';
 import {
-  cacheTrackFromUrl,
+  cacheTrack,
+  cancelCacheDownloads,
   clearAllCache,
   getCachedTrackUri,
   getCacheStats,
@@ -42,7 +49,6 @@ import {
   setCacheCapMb,
 } from '../services/cacheManager';
 import {
-  clearLocalLibrary,
   loadLocalLibrary,
   loadLocalPlaylists,
   saveLocalLibrary,
@@ -75,6 +81,8 @@ interface MusicContextValue {
   sleepMinutes: SleepTimerMinutes;
   cacheStats: CacheStats;
   cachedTrackSet: Set<string>;
+  offlineTrackSet: Set<string>;
+  pendingPlaylistIds: number[];
   signIn: (username: string, password: string) => Promise<void>;
   signOut: () => Promise<void>;
   syncLibrary: (force?: boolean) => Promise<void>;
@@ -102,6 +110,16 @@ interface MusicContextValue {
 interface PlaybackTimeContextValue {
   positionSec: number;
   durationSec: number;
+}
+
+const emptyCacheStats: CacheStats = { usedBytes: 0, automaticBytes: 0, capMb: 500, cachedIds: [], offlineIds: [] };
+
+function accountScope(user: User) {
+  return `${encodeURIComponent(API_BASE_URL).replace(/%/g, '_')}-${user.id}`;
+}
+
+function showError(title: string, error: unknown) {
+  Alert.alert(title, error instanceof Error ? error.message : 'Please try again.');
 }
 
 const MusicContext = createContext<MusicContextValue | null>(null);
@@ -145,6 +163,8 @@ export function MusicProvider({ children }: { children: React.ReactNode }) {
   const [tracks, setTracks] = useState<Track[]>([]);
   const [playlists, setPlaylists] = useState<Playlist[]>([]);
   const [pinnedPlaylistIds, setPinnedPlaylistIds] = useState<number[]>([]);
+  const [pendingPlaylistIds, setPendingPlaylistIds] = useState<number[]>([]);
+  const pendingPins = useRef(new Set<number>());
   const [catalogVersion, setCatalogVersion] = useState<number | null>(null);
   const [syncing, setSyncing] = useState(false);
 
@@ -157,20 +177,32 @@ export function MusicProvider({ children }: { children: React.ReactNode }) {
   const [shuffleOn, setShuffleOn] = useState(false);
   const [repeatMode, setRepeatMode] = useState<RepeatMode>('off');
   const [sleepMinutes, setSleepMinutes] = useState<SleepTimerMinutes>(0);
-  const [cacheStats, setCacheStats] = useState<CacheStats>({
-    usedBytes: 0,
-    capMb: 500,
-    cachedIds: [],
-  });
+  const [cacheStats, setCacheStats] = useState<CacheStats>(emptyCacheStats);
+  const sessionRef = useRef<StoredSession | null>(null);
+  const syncRequest = useRef(createRequestSequence());
+  const playRequest = useRef(createRequestSequence());
+  const pendingPlayback = useRef<number | null>(null);
+  const pinIdsRef = useRef<number[]>([]);
+  const persistSession = useRef<Promise<void>>(Promise.resolve());
+
+  const storeSession = useCallback((session: StoredSession | null) => {
+    const save = persistSession.current.then(() => session ? saveSession(session) : clearSession());
+    persistSession.current = save.catch(() => {});
+    return save;
+  }, []);
+
+  const setPinIds = useCallback((ids: number[]) => {
+    pinIdsRef.current = ids;
+    setPinnedPlaylistIds(ids);
+  }, []);
 
   const playlistRef = useRef<AudioPlaylist | null>(null);
   const unsubRef = useRef<(() => void) | null>(null);
   const sleepTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const windowTracksRef = useRef<Track[]>([]);
   const suppressTransitionRef = useRef(false);
+  const onQueueEnded = useRef<(() => Promise<void>) | null>(null);
 
-  const tokenRef = useRef(token);
-  tokenRef.current = token;
   const tracksRef = useRef(tracks);
   tracksRef.current = tracks;
   const queueRef = useRef(queue);
@@ -184,33 +216,19 @@ export function MusicProvider({ children }: { children: React.ReactNode }) {
   const positionSecRef = useRef(positionSec);
   positionSecRef.current = positionSec;
 
-  const pinnedTrackIds = useMemo(() => {
-    const ids = new Set<string>();
-    const pinnedSet = new Set(pinnedPlaylistIds);
-    for (const pl of playlists) {
-      if (pinnedSet.has(pl.id)) {
-        for (const tid of pl.track_ids) ids.add(tid);
-      }
-    }
-    return ids;
-  }, [playlists, pinnedPlaylistIds]);
-
-  const pinnedTrackIdsRef = useRef(pinnedTrackIds);
-  pinnedTrackIdsRef.current = pinnedTrackIds;
-
   const cachedTrackSet = useMemo(() => new Set(cacheStats.cachedIds), [cacheStats.cachedIds]);
+  const offlineTrackSet = useMemo(() => new Set(cacheStats.offlineIds), [cacheStats.offlineIds]);
 
-  const refreshCacheStats = useCallback(async () => {
-    const stats = await getCacheStats();
-    setCacheStats(stats);
+  const refreshCacheStats = useCallback(async (owner: string) => {
+    const stats = await getCacheStats(owner);
+    if (sessionRef.current && accountScope(sessionRef.current.user) === owner) setCacheStats(stats);
   }, []);
 
   const resolveSource = useCallback(
-    async (track: Track, authToken: string): Promise<{ uri: string; name: string; isRemote: boolean }> => {
-      const cached = await getCachedTrackUri(track);
-      if (cached) {
-        return { uri: cached, name: track.id, isRemote: false };
-      }
+    async (track: Track, owner: string, authToken: string | null): Promise<{ uri: string; name: string; isRemote: boolean }> => {
+      const cached = await getCachedTrackUri(owner, track);
+      if (cached) return { uri: cached, name: track.id, isRemote: false };
+      if (!authToken) throw new Error('Sign in again or choose a downloaded song.');
       const { url } = await getStreamUrlRequest(authToken, track.b2_key);
       return { uri: url, name: track.id, isRemote: true };
     },
@@ -218,81 +236,144 @@ export function MusicProvider({ children }: { children: React.ReactNode }) {
   );
 
   const syncWithServer = useCallback(
-    async (authToken: string, knownVersion: number | null) => {
+    async (session: StoredSession, knownVersion: number | null) => {
+      const authToken = session.token;
+      if (!authToken || sessionRef.current !== session) return;
+      const request = syncRequest.current.next();
+      const owner = accountScope(session.user);
+      const isCurrent = () => syncRequest.current.isCurrent(request) && sessionRef.current === session;
       setSyncing(true);
       try {
         const [trackRes, plRes] = await Promise.all([
           fetchTracksRequest(authToken, knownVersion),
           fetchPlaylistsRequest(authToken),
         ]);
-
+        if (!isCurrent()) return;
         if (!trackRes.upToDate && trackRes.tracks) {
+          tracksRef.current = trackRes.tracks;
           setTracks(trackRes.tracks);
+          setCurrentTrack((current) => current
+            ? trackRes.tracks?.find((t) => t.id === current.id) ?? current
+            : current);
           setCatalogVersion(trackRes.catalogVersion);
-          await saveLocalLibrary({
+          await saveLocalLibrary(owner, {
             catalogVersion: trackRes.catalogVersion,
             tracks: trackRes.tracks,
           });
         }
+        if (!isCurrent()) return;
         setPlaylists(plRes.playlists);
-        await saveLocalPlaylists(plRes.playlists);
+        await saveLocalPlaylists(owner, plRes.playlists);
       } finally {
-        setSyncing(false);
+        if (isCurrent()) setSyncing(false);
       }
     },
     []
   );
 
-  useEffect(() => {
-    (async () => {
-      try {
-        const [session, localLib, localPls, pinnedIds, stats] = await Promise.all([
-          loadSession(),
-          loadLocalLibrary(),
-          loadLocalPlaylists(),
-          loadPinnedPlaylistIds(),
-          getCacheStats(),
-        ]);
-        setPinnedPlaylistIds(pinnedIds);
-        setCacheStats(stats);
+  const hydrateAccount = useCallback(async (session: StoredSession) => {
+    const owner = accountScope(session.user);
+    const [localLib, localPls, pinnedIds, stats] = await Promise.allSettled([
+      loadLocalLibrary(owner),
+      loadLocalPlaylists(owner),
+      loadPinnedPlaylistIds(owner),
+      getCacheStats(owner),
+    ]);
+    if (sessionRef.current !== session) return null;
+    const library = localLib.status === 'fulfilled' ? localLib.value : null;
+    setTracks(library?.tracks ?? []);
+    setCatalogVersion(library?.catalogVersion ?? null);
+    setQueue([]);
+    setPlaylists(localPls.status === 'fulfilled' ? localPls.value : []);
+    setPinIds(pinnedIds.status === 'fulfilled' ? pinnedIds.value : []);
+    setCacheStats(stats.status === 'fulfilled' ? stats.value : emptyCacheStats);
+    return library?.catalogVersion ?? null;
+  }, [setPinIds]);
 
-        if (localLib) {
-          setTracks(localLib.tracks);
-          setCatalogVersion(localLib.catalogVersion);
-          setQueue(localLib.tracks);
-        }
-        if (localPls.length) {
-          setPlaylists(localPls);
-        }
-        if (session) {
-          setUser(session.user);
-          setToken(session.token);
-          syncWithServer(session.token, localLib?.catalogVersion ?? null).catch(() => {});
-        }
+  const resetPlayback = useCallback(() => {
+    playRequest.current.next();
+    pendingPlayback.current = null;
+    windowTracksRef.current = [];
+    queueRef.current = [];
+    currentTrackRef.current = null;
+    unsubRef.current?.();
+    unsubRef.current = null;
+    clearLockScreen(playlistRef.current);
+    playlistRef.current?.clear();
+    if (sleepTimerRef.current) clearTimeout(sleepTimerRef.current);
+    sleepTimerRef.current = null;
+    setQueue([]);
+    setCurrentTrack(null);
+    setPositionSec(0);
+    setDurationSec(0);
+    setIsPlaying(false);
+    setIsBuffering(false);
+    setSleepMinutes(0);
+  }, []);
+
+  useEffect(() => {
+    const unsubscribe = onUnauthorized((rejectedToken) => {
+      const session = sessionRef.current;
+      if (!session || session.token !== rejectedToken) return;
+      const offlineSession = { ...session, token: null };
+      sessionRef.current = offlineSession;
+      cancelCacheDownloads(accountScope(session.user));
+      syncRequest.current.next();
+      setSyncing(false);
+      setToken(null);
+      void storeSession(offlineSession).catch(() => {});
+    });
+    let mounted = true;
+    void (async () => {
+      try {
+        const session = await loadSession();
+        if (!session || !mounted) return;
+        sessionRef.current = session;
+        const version = await hydrateAccount(session);
+        if (!mounted || sessionRef.current !== session) return;
+        setUser(session.user);
+        setToken(session.token);
+        if (session.token) void syncWithServer(session, version).catch(() => {});
+      } catch {
+        // Local storage failure must not trap the app on its splash screen.
       } finally {
-        setBooting(false);
+        if (mounted) setBooting(false);
       }
     })();
 
+    const appState = AppState.addEventListener('change', (state) => {
+      const session = sessionRef.current;
+      if (state === 'active' && session) void refreshCacheStats(accountScope(session.user)).catch(() => {});
+    });
+
     return () => {
+      mounted = false;
+      appState.remove();
+      unsubscribe();
       unsubRef.current?.();
       if (sleepTimerRef.current) clearTimeout(sleepTimerRef.current);
     };
-  }, [syncWithServer]);
+  }, [hydrateAccount, refreshCacheStats, storeSession, syncWithServer]);
 
-  const handleTrackChanged = useCallback(
+  const autoCache = useCallback((owner: string, track: Track, url: string) => {
+    void cacheTrack(owner, track, async () => url, false)
+      .then((uri) => uri ? refreshCacheStats(owner) : undefined)
+      .catch(() => {});
+  }, [refreshCacheStats]);
+
+    const handleTrackChanged = useCallback(
     async ({ currentIndex }: { previousIndex: number; currentIndex: number }) => {
-      if (suppressTransitionRef.current) return;
+      if (suppressTransitionRef.current || pendingPlayback.current !== null) return;
       const pl = playlistRef.current;
-      const authToken = tokenRef.current;
-      if (!pl || !authToken) return;
-
+      const session = sessionRef.current;
+      if (!pl || !session || pl.currentIndex !== currentIndex) return;
+      const owner = accountScope(session.user);
+      const revision = playRequest.current.current();
       const sourceId = pl.sources[currentIndex]?.name;
       if (!sourceId || sourceId === currentTrackRef.current?.id) return;
 
-      const nextTrack =
-        windowTracksRef.current.find((t) => t.id === sourceId) ||
-        tracksRef.current.find((t) => t.id === sourceId);
+      const nextTrack = windowTracksRef.current.find((track) => track.id === sourceId)
+        ?? tracksRef.current.find((track) => track.id === sourceId);
       if (!nextTrack) return;
 
       currentTrackRef.current = nextTrack;
@@ -302,64 +383,38 @@ export function MusicProvider({ children }: { children: React.ReactNode }) {
       updateLockScreenTrack(pl, nextTrack);
 
       const activeSourceUri = pl.sources[currentIndex]?.uri;
-      if (activeSourceUri && activeSourceUri.startsWith('http')) {
-        void cacheTrackFromUrl(nextTrack, activeSourceUri, pinnedTrackIdsRef.current).then(() =>
-          refreshCacheStats()
-        );
-      }
+      if (activeSourceUri?.startsWith('https://')) autoCache(owner, nextTrack, activeSourceUri);
 
       const activeQueue = queueRef.current.length > 0 ? queueRef.current : tracksRef.current;
+      const direction = currentIndex >= windowTracksRef.current.length - 1 ? 1 : currentIndex === 0 ? -1 : 0;
+      if (direction === 0) return;
 
-      // Slide the 3-slot window without disturbing the playing item
-      if (currentIndex >= windowTracksRef.current.length - 1) {
-        if (windowTracksRef.current.length >= 3) {
-          pl.remove(0);
-          windowTracksRef.current.shift();
-        }
-        const upcoming = pickAdjacentTrack(
-          nextTrack,
-          activeQueue,
-          1,
-          shuffleRef.current,
-          repeatRef.current
-        );
-        if (upcoming && upcoming.id !== nextTrack.id) {
-          try {
-            const src = await resolveSource(upcoming, authToken);
-            if (currentTrackRef.current?.id === nextTrack.id) {
-              pl.add({ uri: src.uri, name: src.name });
-              windowTracksRef.current.push(upcoming);
-            }
-          } catch {
-            // Will retry on manual skip
+      const adjacent = pickAdjacentTrack(nextTrack, activeQueue, direction, shuffleRef.current, repeatRef.current);
+      if (!adjacent || adjacent.id === nextTrack.id) return;
+      try {
+        const source = await resolveSource(adjacent, owner, sessionRef.current?.token ?? null);
+        if (!playRequest.current.isCurrent(revision) || currentTrackRef.current?.id !== nextTrack.id
+            || pl.sources[pl.currentIndex]?.name !== nextTrack.id) return;
+        if (direction === 1) {
+          if (windowTracksRef.current.length >= 3) {
+            pl.remove(0);
+            windowTracksRef.current.shift();
           }
-        }
-      } else if (currentIndex === 0) {
-        if (windowTracksRef.current.length >= 3) {
-          pl.remove(windowTracksRef.current.length - 1);
-          windowTracksRef.current.pop();
-        }
-        const preceding = pickAdjacentTrack(
-          nextTrack,
-          activeQueue,
-          -1,
-          shuffleRef.current,
-          repeatRef.current
-        );
-        if (preceding && preceding.id !== nextTrack.id) {
-          try {
-            const src = await resolveSource(preceding, authToken);
-            if (currentTrackRef.current?.id === nextTrack.id) {
-              pl.insert({ uri: src.uri, name: src.name }, 0);
-              windowTracksRef.current.unshift(preceding);
-            }
-          } catch {
-            // Will retry on manual skip
+          pl.add({ uri: source.uri, name: source.name });
+          windowTracksRef.current.push(adjacent);
+        } else {
+          if (windowTracksRef.current.length >= 3) {
+            pl.remove(windowTracksRef.current.length - 1);
+            windowTracksRef.current.pop();
           }
+          pl.insert({ uri: source.uri, name: source.name }, 0);
+          windowTracksRef.current.unshift(adjacent);
         }
+      } catch {
+        // An unavailable neighbor must not interrupt the current song.
       }
     },
-    [resolveSource, refreshCacheStats]
+    [resolveSource, autoCache]
   );
 
   const attachPlaylistListeners = useCallback(
@@ -368,10 +423,20 @@ export function MusicProvider({ children }: { children: React.ReactNode }) {
       unsubRef.current = subscribePlaylistEvents(
         pl,
         (status) => {
+          if (pendingPlayback.current !== null) return;
+          if ('error' in status && status.error) {
+            setIsBuffering(false);
+            setIsPlaying(false);
+            Alert.alert('Playback failed', 'Try the song again or choose an offline download.');
+            return;
+          }
           setIsPlaying(status.playing);
           setIsBuffering(status.isBuffering);
           setPositionSec(status.currentTime || 0);
           if (status.duration > 0) setDurationSec(status.duration);
+          if (status.didJustFinish && repeatRef.current !== 'one' && status.currentIndex >= status.trackCount - 1) {
+            void onQueueEnded.current?.();
+          }
         },
         (data) => {
           void handleTrackChanged(data);
@@ -383,95 +448,94 @@ export function MusicProvider({ children }: { children: React.ReactNode }) {
 
   const playTrack = useCallback(
     async (track: Track, queueList?: Track[]) => {
-      const authToken = tokenRef.current;
-      if (!authToken) return;
-
+      const session = sessionRef.current;
+      if (!session) return;
+      const owner = accountScope(session.user);
+      const id = playRequest.current.next();
+      pendingPlayback.current = id;
+      const isCurrent = () => playRequest.current.isCurrent(id);
       const activeQueue = queueList ?? (queueRef.current.length > 0 ? queueRef.current : tracksRef.current);
-      if (queueList) setQueue(queueList);
-
-      currentTrackRef.current = track;
-      setCurrentTrack(track);
-      setPositionSec(0);
-      setDurationSec(track.duration_sec || 0);
       setIsBuffering(true);
 
-      const prevTrack = pickAdjacentTrack(
-        track,
-        activeQueue,
-        -1,
-        shuffleRef.current,
-        repeatRef.current
-      );
-      const nextTrack = pickAdjacentTrack(
-        track,
-        activeQueue,
-        1,
-        shuffleRef.current,
-        repeatRef.current
-      );
-
-      const currentSrc = await resolveSource(track, authToken);
-      const [prevSrc, nextSrc] = await Promise.all([
-        prevTrack ? resolveSource(prevTrack, authToken).catch(() => null) : Promise.resolve(null),
-        nextTrack ? resolveSource(nextTrack, authToken).catch(() => null) : Promise.resolve(null),
-      ]);
-
-      const windowTracks: Track[] = [];
-      const sources: Array<{ uri: string; name: string }> = [];
-      if (prevTrack && prevSrc) {
-        windowTracks.push(prevTrack);
-        sources.push({ uri: prevSrc.uri, name: prevSrc.name });
-      }
-      const startIndex = sources.length;
-      windowTracks.push(track);
-      sources.push({ uri: currentSrc.uri, name: currentSrc.name });
-      if (nextTrack && nextSrc) {
-        windowTracks.push(nextTrack);
-        sources.push({ uri: nextSrc.uri, name: nextSrc.name });
-      }
-
-      windowTracksRef.current = windowTracks;
-      suppressTransitionRef.current = true;
-
-      const pl = await loadPlaylistWindow(
-        sources,
-        startIndex,
-        track,
-        repeatRef.current === 'one'
-      );
-      playlistRef.current = pl;
-      attachPlaylistListeners(pl);
-
-      setTimeout(() => {
+      try {
+        const current = await resolveSource(track, owner, session.token);
+        if (!isCurrent()) return;
+        const pl = await loadPlaylistWindow(
+          [{ uri: current.uri, name: current.name }],
+          0,
+          track,
+          repeatRef.current === 'one',
+          () => {
+            if (!isCurrent()) return false;
+            suppressTransitionRef.current = true;
+            windowTracksRef.current = [track];
+            return true;
+          }
+        );
+        if (!pl || !isCurrent()) return;
+        playlistRef.current = pl;
+        queueRef.current = activeQueue;
+        setQueue(activeQueue);
+        currentTrackRef.current = track;
+        setCurrentTrack(track);
+        setPositionSec(0);
+        setDurationSec(track.duration_sec || 0);
+        setIsPlaying(pl.playing);
+        attachPlaylistListeners(pl);
+        pendingPlayback.current = null;
         suppressTransitionRef.current = false;
-      }, 200);
+        setIsBuffering(pl.isBuffering);
 
-      if (currentSrc.isRemote) {
-        cacheTrackFromUrl(track, currentSrc.uri, pinnedTrackIdsRef.current).then(() => {
-          void refreshCacheStats();
-        });
-      } else {
-        void refreshCacheStats();
+        if (current.isRemote) autoCache(owner, track, current.uri);
+
+        // Resolve forward first in parallel with previous. Neither delays the selected song.
+        const addNeighbor = async (direction: -1 | 1) => {
+          const next = pickAdjacentTrack(track, activeQueue, direction, shuffleRef.current, repeatRef.current);
+          if (!next) return;
+          try {
+            const source = await resolveSource(next, owner, sessionRef.current?.token ?? null);
+            if (!isCurrent() || currentTrackRef.current?.id !== track.id
+                || pl.sources[pl.currentIndex]?.name !== track.id) return;
+            if (direction === 1 && pl.currentIndex === pl.trackCount - 1) {
+              pl.add({ uri: source.uri, name: source.name });
+              windowTracksRef.current.push(next);
+            } else if (direction === -1 && pl.currentIndex === 0) {
+              pl.insert({ uri: source.uri, name: source.name }, 0);
+              windowTracksRef.current.unshift(next);
+            }
+          } catch {
+            // A neighbor can still be retried on manual skip.
+          }
+        };
+        void addNeighbor(1);
+        void addNeighbor(-1);
+      } catch (error) {
+        if (isCurrent()) showError('Could not play song', error);
+      } finally {
+        if (isCurrent() && pendingPlayback.current === id) {
+          pendingPlayback.current = null;
+          suppressTransitionRef.current = false;
+          setIsBuffering(false);
+        }
       }
     },
-    [resolveSource, attachPlaylistListeners, refreshCacheStats]
+    [resolveSource, attachPlaylistListeners, autoCache]
   );
 
   const playNext = useCallback(async () => {
     const pl = playlistRef.current;
-    if (pl && pl.currentIndex + 1 < pl.trackCount) {
+    if (pendingPlayback.current === null && pl && pl.currentIndex + 1 < pl.trackCount) {
       pl.next();
       return;
     }
     const activeQueue = queueRef.current.length > 0 ? queueRef.current : tracksRef.current;
-    if (activeQueue.length === 0) return;
-    if (shuffleRef.current) {
-      const pick = activeQueue[Math.floor(Math.random() * activeQueue.length)];
-      await playTrack(pick, activeQueue);
-    } else if (repeatRef.current === 'all') {
-      await playTrack(activeQueue[0], activeQueue);
-    }
+    const current = currentTrackRef.current;
+    if (!current) return;
+    const next = pickAdjacentTrack(current, activeQueue, 1, shuffleRef.current, repeatRef.current);
+    if (next) await playTrack(next, activeQueue);
+    else if (repeatRef.current === 'all') await playTrack(current, activeQueue);
   }, [playTrack]);
+  onQueueEnded.current = playNext;
 
   const playPrev = useCallback(async () => {
     const pl = playlistRef.current;
@@ -480,48 +544,76 @@ export function MusicProvider({ children }: { children: React.ReactNode }) {
       await pl.seekTo(0);
       return;
     }
-    if (pl.currentIndex > 0) {
+    if (pendingPlayback.current === null && pl.currentIndex > 0) {
       pl.previous();
       return;
     }
     const activeQueue = queueRef.current.length > 0 ? queueRef.current : tracksRef.current;
-    if (activeQueue.length > 0 && repeatRef.current === 'all') {
-      await playTrack(activeQueue[activeQueue.length - 1], activeQueue);
-    } else {
-      await pl.seekTo(0);
-    }
+    const current = currentTrackRef.current;
+    const previous = current ? pickAdjacentTrack(current, activeQueue, -1, shuffleRef.current, repeatRef.current) : null;
+    if (previous) await playTrack(previous, activeQueue);
+    else await pl.seekTo(0);
   }, [playTrack]);
 
   const signIn = useCallback(
     async (username: string, password: string) => {
       const res = await loginRequest(username, password);
-      await saveSession({ token: res.token, user: res.user });
-      setToken(res.token);
-      setUser(res.user);
-      await syncWithServer(res.token, null);
+      const next = { token: res.token, user: res.user };
+      const previous = sessionRef.current;
+      const switchedAccount = !previous || accountScope(previous.user) !== accountScope(next.user);
+      if (switchedAccount) {
+        resetPlayback();
+        setUser(null);
+        setToken(null);
+        pendingPins.current = new Set();
+        setPendingPlaylistIds([]);
+      }
+      if (previous) cancelCacheDownloads(accountScope(previous.user));
+      sessionRef.current = next;
+      const save = storeSession(next);
+      const version = switchedAccount ? await hydrateAccount(next) : null;
+      await save;
+      if (sessionRef.current !== next) return;
+      setToken(next.token);
+      setUser(next.user);
+      void syncWithServer(next, version).catch((error) => {
+        if (sessionRef.current === next) showError('Could not sync library', error);
+      });
     },
-    [syncWithServer]
+    [hydrateAccount, resetPlayback, storeSession, syncWithServer]
   );
 
   const signOut = useCallback(async () => {
-    playlistRef.current?.pause();
-    clearLockScreen(playlistRef.current);
-    await clearSession();
-    await clearLocalLibrary();
+    const session = sessionRef.current;
+    sessionRef.current = null;
+    syncRequest.current.next();
+    if (session) cancelCacheDownloads(accountScope(session.user));
+    resetPlayback();
+    pendingPins.current = new Set();
+    setPendingPlaylistIds([]);
+    setPinIds([]);
     setToken(null);
     setUser(null);
     setTracks([]);
     setPlaylists([]);
-    setCurrentTrack(null);
-    setIsPlaying(false);
-  }, []);
+    setCatalogVersion(null);
+    setCacheStats(emptyCacheStats);
+    setSyncing(false);
+    if (session?.token) void logoutRequest(session.token).catch(() => {});
+    await storeSession(null);
+  }, [resetPlayback, setPinIds, storeSession]);
 
   const syncLibrary = useCallback(
     async (force = false) => {
-      if (!token) return;
-      await syncWithServer(token, force ? null : catalogVersion);
+      const session = sessionRef.current;
+      if (!session?.token) return;
+      try {
+        await syncWithServer(session, force ? null : catalogVersion);
+      } catch (error) {
+        if (sessionRef.current === session) showError('Could not sync library', error);
+      }
     },
-    [token, catalogVersion, syncWithServer]
+    [catalogVersion, syncWithServer]
   );
 
   const togglePlayPause = useCallback(() => {
@@ -569,69 +661,86 @@ export function MusicProvider({ children }: { children: React.ReactNode }) {
     }
   }, []);
 
-  const toggleFavorite = useCallback(
-    async (trackId: string) => {
-      if (!token) return;
-      const res = await toggleFavoriteRequest(token, trackId);
-      setTracks((prev) => {
-        const next = prev.map((t) =>
-          t.id === trackId ? { ...t, is_favorite: res.is_favorite } : t
-        );
-        void saveLocalLibrary({ catalogVersion: res.catalogVersion, tracks: next });
-        return next;
-      });
-      setCurrentTrack((cur) =>
-        cur && cur.id === trackId ? { ...cur, is_favorite: res.is_favorite } : cur
-      );
-      setCatalogVersion(res.catalogVersion);
-    },
-    [token]
-  );
+  const syncAfterMutation = useCallback(async (session: StoredSession) => {
+    if (sessionRef.current !== session) return;
+    syncRequest.current.next();
+    setCatalogVersion(null);
+    try {
+      await saveLocalLibrary(accountScope(session.user), { catalogVersion: null, tracks: tracksRef.current });
+      if (sessionRef.current === session) await syncWithServer(session, null);
+    } catch (error) {
+      if (sessionRef.current === session) showError('Saved, but could not sync the library', error);
+    }
+  }, [syncWithServer]);
 
-  const deleteTrack = useCallback(
-    async (trackId: string) => {
-      if (!token || user?.role !== 'admin') return;
-      const res = await deleteTrackRequest(token, trackId);
-      await removeCachedTrack(trackId);
-      await refreshCacheStats();
+  const toggleFavorite = useCallback(async (trackId: string) => {
+    const session = sessionRef.current;
+    if (!session?.token) return;
+    const track = tracksRef.current.find((item) => item.id === trackId);
+    if (!track) return;
+    try {
+      const result = await toggleFavoriteRequest(session.token, trackId, !track.is_favorite);
+      if (sessionRef.current !== session) return;
+      const next = tracksRef.current.map((item) =>
+        item.id === trackId ? { ...item, is_favorite: result.is_favorite } : item);
+      tracksRef.current = next;
+      setTracks(next);
+      setCurrentTrack((current) =>
+        current?.id === trackId ? { ...current, is_favorite: result.is_favorite } : current);
+      await syncAfterMutation(session);
+    } catch (error) {
+      if (sessionRef.current === session) showError('Could not update favorite', error);
+    }
+  }, [syncAfterMutation]);
 
-      setTracks((prev) => {
-        const next = prev.filter((t) => t.id !== trackId);
-        void saveLocalLibrary({ catalogVersion: res.catalogVersion, tracks: next });
-        return next;
-      });
-      setPlaylists((prev) => {
-        const next = prev.map((pl) => ({
-          ...pl,
-          track_ids: pl.track_ids.filter((id) => id !== trackId),
-        }));
-        void saveLocalPlaylists(next);
-        return next;
-      });
-      if (currentTrack?.id === trackId) {
-        playlistRef.current?.pause();
-        setCurrentTrack(null);
-        setIsPlaying(false);
+  const deleteTrack = useCallback(async (trackId: string) => {
+    const session = sessionRef.current;
+    if (!session?.token || session.user.role !== 'admin') return;
+    await deleteTrackRequest(session.token, trackId);
+    if (sessionRef.current !== session) return;
+
+    const deleted = tracksRef.current.find((track) => track.id === trackId);
+    const next = tracksRef.current.filter((track) => track.id !== trackId);
+    tracksRef.current = next;
+    setTracks(next);
+    setPlaylists((items) => items.map((playlist) => ({
+      ...playlist,
+      track_ids: playlist.track_ids.filter((id) => id !== trackId),
+    })));
+    if (currentTrackRef.current?.id === trackId) resetPlayback();
+    else {
+      queueRef.current = queueRef.current.filter((track) => track.id !== trackId);
+      setQueue(queueRef.current);
+      const index = windowTracksRef.current.findIndex((track) => track.id === trackId);
+      if (index !== -1) {
+        playlistRef.current?.remove(index);
+        windowTracksRef.current.splice(index, 1);
       }
-      setCatalogVersion(res.catalogVersion);
-    },
-    [token, user, currentTrack, refreshCacheStats]
-  );
+    }
+
+    const owner = accountScope(session.user);
+    try {
+      if (deleted) await removeCachedTrack(owner, deleted);
+      await refreshCacheStats(owner);
+    } finally {
+      await syncAfterMutation(session);
+    }
+  }, [refreshCacheStats, resetPlayback, syncAfterMutation]);
 
   const uploadTrackFromPhone = useCallback(async (): Promise<string | null> => {
-    if (!token || user?.role !== 'admin') return null;
+    const session = sessionRef.current;
+    if (!session?.token || session.user.role !== 'admin') return null;
     const picked = await DocumentPicker.getDocumentAsync({
       type: ['audio/*'],
       copyToCacheDirectory: true,
     });
-    if (picked.canceled || !picked.assets[0]) return null;
+    if (picked.canceled || !picked.assets[0] || sessionRef.current !== session) return null;
 
     const asset = picked.assets[0];
-    const mimeType = asset.mimeType || 'audio/mpeg';
+    const originalMime = asset.mimeType || 'audio/mpeg';
     const fileName = asset.name || 'upload.mp3';
-    const fileSize = asset.size || 0;
-
-    const { id, b2Key, uploadUrl } = await getUploadUrlRequest(token, fileName, mimeType);
+    const { id, b2Key, uploadUrl, mimeType = originalMime } = await getUploadUrlRequest(session.token, fileName, originalMime);
+    if (sessionRef.current !== session) return null;
     const localFile = new File(asset.uri);
     const uploadResult = await localFile.upload(uploadUrl, {
       httpMethod: 'PUT',
@@ -644,124 +753,172 @@ export function MusicProvider({ children }: { children: React.ReactNode }) {
     if (uploadResult.status < 200 || uploadResult.status >= 300) {
       throw new Error(`Upload failed (${uploadResult.status})`);
     }
+    if (sessionRef.current !== session) return null;
 
-    const cleanTitle = fileName.replace(/\.[^/.]+$/, '').replace(/[_]+/g, ' ').trim();
-    const { track, catalogVersion: nextVersion } = await registerTrackRequest(token, {
+    const cleanTitle = fileName.replace(/\.[^/.]+$/, '').replace(/[_]+/g, ' ').trim() || fileName;
+    const metadata = {
       id,
       b2_key: b2Key,
-      title: cleanTitle || fileName,
-      file_size: fileSize || localFile.size || 1,
+      title: cleanTitle,
+      file_size: asset.size || localFile.size || 1,
       mime_type: mimeType,
       original_filename: fileName,
+    };
+    const register = () => registerTrackRequest(session.token!, metadata);
+    const { track } = await register().catch((error: unknown) => {
+      if (sessionRef.current === session && (!(error instanceof ApiResponseError) || error.status === 409 || error.status >= 500)) {
+        return register();
+      }
+      throw error;
     });
-
+    if (sessionRef.current !== session) return null;
     if (track) {
-      setTracks((prev) => {
-        const next = [...prev, track].sort((a, b) => a.title.localeCompare(b.title));
-        void saveLocalLibrary({ catalogVersion: nextVersion, tracks: next });
-        return next;
-      });
-      setCatalogVersion(nextVersion);
+      const next = [...tracksRef.current.filter((item) => item.id !== track.id), track]
+        .sort((a, b) => a.title.localeCompare(b.title));
+      tracksRef.current = next;
+      setTracks(next);
     }
+    await syncAfterMutation(session);
     return cleanTitle;
-  }, [token, user]);
+  }, [syncAfterMutation]);
 
-  const createPlaylist = useCallback(
-    async (name: string): Promise<Playlist | null> => {
-      if (!token) return null;
-      const { playlist } = await createPlaylistRequest(token, name);
-      setPlaylists((prev) => {
-        const next = [...prev, playlist];
-        void saveLocalPlaylists(next);
-        return next;
-      });
-      return playlist;
-    },
-    [token]
-  );
+  const syncPlaylists = useCallback(async (session: StoredSession) => {
+    if (sessionRef.current !== session) return;
+    try {
+      await syncWithServer(session, catalogVersion);
+    } catch (error) {
+      if (sessionRef.current === session) showError('Saved, but could not refresh playlists', error);
+    }
+  }, [catalogVersion, syncWithServer]);
 
-  const deletePlaylist = useCallback(
-    async (playlistId: number) => {
-      if (!token) return;
-      await deletePlaylistRequest(token, playlistId);
-      setPlaylists((prev) => {
-        const next = prev.filter((p) => p.id !== playlistId);
-        void saveLocalPlaylists(next);
-        return next;
-      });
-    },
-    [token]
-  );
+  const createPlaylist = useCallback(async (name: string): Promise<Playlist | null> => {
+    const session = sessionRef.current;
+    if (!session?.token) return null;
+    const { playlist } = await createPlaylistRequest(session.token, name);
+    if (sessionRef.current !== session) return null;
+    setPlaylists((items) => [...items.filter((item) => item.id !== playlist.id), playlist]);
+    await syncPlaylists(session);
+    return playlist;
+  }, [syncPlaylists]);
 
-  const addTrackToPlaylist = useCallback(
-    async (playlistId: number, trackId: string) => {
-      if (!token) return;
-      await addTrackToPlaylistRequest(token, playlistId, trackId);
-      setPlaylists((prev) => {
-        const next = prev.map((p) =>
-          p.id === playlistId && !p.track_ids.includes(trackId)
-            ? { ...p, track_ids: [...p.track_ids, trackId] }
-            : p
-        );
-        void saveLocalPlaylists(next);
-        return next;
-      });
-    },
-    [token]
-  );
+  const deletePlaylist = useCallback(async (playlistId: number) => {
+    const session = sessionRef.current;
+    if (!session?.token) return;
+    await deletePlaylistRequest(session.token, playlistId);
+    if (sessionRef.current !== session) return;
+    const next = pinIdsRef.current.filter((id) => id !== playlistId);
+    setPinIds(next);
+    setPlaylists((items) => items.filter((playlist) => playlist.id !== playlistId));
+    await savePinnedPlaylistIds(accountScope(session.user), next);
+    await syncPlaylists(session);
+  }, [setPinIds, syncPlaylists]);
 
-  const removeTrackFromPlaylist = useCallback(
-    async (playlistId: number, trackId: string) => {
-      if (!token) return;
-      await removeTrackFromPlaylistRequest(token, playlistId, trackId);
-      setPlaylists((prev) => {
-        const next = prev.map((p) =>
-          p.id === playlistId
-            ? { ...p, track_ids: p.track_ids.filter((id) => id !== trackId) }
-            : p
-        );
-        void saveLocalPlaylists(next);
-        return next;
-      });
-    },
-    [token]
-  );
+  const addTrackToPlaylist = useCallback(async (playlistId: number, trackId: string) => {
+    const session = sessionRef.current;
+    if (!session?.token) return;
+    await addTrackToPlaylistRequest(session.token, playlistId, trackId);
+    if (sessionRef.current !== session) return;
+    setPlaylists((items) => items.map((playlist) =>
+      playlist.id === playlistId && !playlist.track_ids.includes(trackId)
+        ? { ...playlist, track_ids: [...playlist.track_ids, trackId] }
+        : playlist));
+    await syncPlaylists(session);
+  }, [syncPlaylists]);
 
-  const togglePlaylistPin = useCallback(
-    async (playlistId: number) => {
-      const next = pinnedPlaylistIds.includes(playlistId)
-        ? pinnedPlaylistIds.filter((id) => id !== playlistId)
-        : [...pinnedPlaylistIds, playlistId];
-      setPinnedPlaylistIds(next);
-      await savePinnedPlaylistIds(next);
-    },
-    [pinnedPlaylistIds]
-  );
+  const removeTrackFromPlaylist = useCallback(async (playlistId: number, trackId: string) => {
+    const session = sessionRef.current;
+    if (!session?.token) return;
+    await removeTrackFromPlaylistRequest(session.token, playlistId, trackId);
+    if (sessionRef.current !== session) return;
+    setPlaylists((items) => items.map((playlist) =>
+      playlist.id === playlistId
+        ? { ...playlist, track_ids: playlist.track_ids.filter((id) => id !== trackId) }
+        : playlist));
+    await syncPlaylists(session);
+  }, [syncPlaylists]);
 
-  const cacheTrackOffline = useCallback(
-    async (track: Track) => {
-      if (!token) return;
-      const { url } = await getStreamUrlRequest(token, track.b2_key);
-      await cacheTrackFromUrl(track, url, new Set([...pinnedTrackIds, track.id]));
-      await refreshCacheStats();
-    },
-    [token, pinnedTrackIds, refreshCacheStats]
-  );
-
-  const updateCacheCap = useCallback(
-    async (capMb: CacheCapMb) => {
-      const stats = await setCacheCapMb(capMb, pinnedTrackIds);
-      setCacheStats(stats);
-    },
-    [pinnedTrackIds]
-  );
-
-  const wipeCache = useCallback(async () => {
-    const stats = await clearAllCache();
-    setCacheStats(stats);
+  const downloadSong = useCallback(async (session: StoredSession, track: Track) => {
+    const owner = accountScope(session.user);
+    const uri = await cacheTrack(owner, track, async () => {
+      if (sessionRef.current !== session || !session.token) throw new Error('Sign in again to download new songs.');
+      return (await getStreamUrlRequest(session.token, track.b2_key)).url;
+    }, true);
+    if (!uri) throw new Error('Download did not finish. Try again.');
   }, []);
 
-  const musicValue = useMemo<MusicContextValue>(
+  const togglePlaylistPin = useCallback(async (playlistId: number) => {
+    const session = sessionRef.current;
+    const playlist = playlists.find((entry) => entry.id === playlistId);
+    if (!session || !playlist || pendingPins.current.size > 0) return;
+    const owner = accountScope(session.user);
+    const fullyOffline = playlist.track_ids.length > 0 && playlist.track_ids.every((id) => offlineTrackSet.has(id));
+    if (pinIdsRef.current.includes(playlistId) && fullyOffline) {
+      const next = pinIdsRef.current.filter((id) => id !== playlistId);
+      await savePinnedPlaylistIds(owner, next);
+      if (sessionRef.current === session) setPinIds(next);
+      return;
+    }
+    if (!playlist.track_ids.length) throw new Error('Add songs to the playlist first.');
+    const pending = pendingPins.current;
+    pending.add(playlistId);
+    setPendingPlaylistIds([...pending]);
+    try {
+      for (const id of playlist.track_ids) {
+        if (sessionRef.current !== session) return;
+        const track = tracksRef.current.find((item) => item.id === id);
+        if (!track) throw new Error('Sync your library before downloading this playlist.');
+        await downloadSong(session, track);
+      }
+      if (sessionRef.current !== session) return;
+      const next = Array.from(new Set([...pinIdsRef.current, playlistId]));
+      await savePinnedPlaylistIds(owner, next);
+      if (sessionRef.current === session) setPinIds(next);
+    } finally {
+      pending.delete(playlistId);
+      if (pendingPins.current === pending && sessionRef.current && accountScope(sessionRef.current.user) === owner) {
+        setPendingPlaylistIds([...pending]);
+        await refreshCacheStats(owner);
+      }
+    }
+  }, [playlists, offlineTrackSet, downloadSong, refreshCacheStats, setPinIds]);
+
+  const cacheTrackOffline = useCallback(async (track: Track) => {
+    const session = sessionRef.current;
+    if (!session) return;
+    try {
+      await downloadSong(session, track);
+    } finally {
+      await refreshCacheStats(accountScope(session.user));
+    }
+  }, [downloadSong, refreshCacheStats]);
+
+  const updateCacheCap = useCallback(async (capMb: CacheCapMb) => {
+    const session = sessionRef.current;
+    if (!session) return;
+    try {
+      const stats = await setCacheCapMb(accountScope(session.user), capMb);
+      if (sessionRef.current === session) setCacheStats(stats);
+    } catch (error) {
+      if (sessionRef.current === session) showError('Could not update cache settings', error);
+    }
+  }, []);
+
+  const wipeCache = useCallback(async () => {
+    const session = sessionRef.current;
+    if (!session) return;
+    try {
+      resetPlayback();
+      const stats = await clearAllCache(accountScope(session.user));
+      if (sessionRef.current === session) {
+        setPinIds([]);
+        setCacheStats(stats);
+      }
+    } catch (error) {
+      if (sessionRef.current === session) showError('Could not clear downloads', error);
+    }
+  }, [resetPlayback, setPinIds]);
+
+    const musicValue = useMemo<MusicContextValue>(
     () => ({
       booting,
       user,
@@ -779,6 +936,8 @@ export function MusicProvider({ children }: { children: React.ReactNode }) {
       sleepMinutes,
       cacheStats,
       cachedTrackSet,
+      offlineTrackSet,
+      pendingPlaylistIds,
       signIn,
       signOut,
       syncLibrary,
@@ -819,6 +978,8 @@ export function MusicProvider({ children }: { children: React.ReactNode }) {
       sleepMinutes,
       cacheStats,
       cachedTrackSet,
+      offlineTrackSet,
+      pendingPlaylistIds,
       signIn,
       signOut,
       syncLibrary,

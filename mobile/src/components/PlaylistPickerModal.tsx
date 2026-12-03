@@ -18,6 +18,7 @@ interface TrackActionsModalProps {
   playlists: Playlist[];
   isAdmin: boolean;
   isCached: boolean;
+  canEdit: boolean;
   onClose: () => void;
   onAddToPlaylist: (playlistId: number, trackId: string) => Promise<void>;
   onCreatePlaylistAndAdd: (name: string, trackId: string) => Promise<void>;
@@ -30,6 +31,7 @@ export function TrackActionsModal({
   playlists,
   isAdmin,
   isCached,
+  canEdit,
   onClose,
   onAddToPlaylist,
   onCreatePlaylistAndAdd,
@@ -84,7 +86,7 @@ export function TrackActionsModal({
             </TouchableOpacity>
           </View>
 
-          {!isCached && (
+          {!isCached && canEdit && (
             <TouchableOpacity
               disabled={busy}
               onPress={async () => {
@@ -92,6 +94,8 @@ export function TrackActionsModal({
                 try {
                   await onCacheOffline(track);
                   onClose();
+                } catch (error) {
+                  Alert.alert('Download failed', error instanceof Error ? error.message : 'Try again.');
                 } finally {
                   setBusy(false);
                 }
@@ -99,7 +103,7 @@ export function TrackActionsModal({
               style={styles.actionRow}
             >
               <Ionicons name="download-outline" size={20} color={colors.spotifyGreen} />
-              <Text style={typography.title}>Save Offline to Phone Cache</Text>
+              <Text style={typography.title}>Download for Offline Listening</Text>
             </TouchableOpacity>
           )}
 
@@ -110,12 +114,14 @@ export function TrackActionsModal({
               return (
                 <TouchableOpacity
                   key={pl.id}
-                  disabled={busy || alreadyIn}
+                  disabled={busy || alreadyIn || !canEdit}
                   onPress={async () => {
                     setBusy(true);
                     try {
                       await onAddToPlaylist(pl.id, track.id);
                       onClose();
+                    } catch (error) {
+                      Alert.alert('Could not add song', error instanceof Error ? error.message : 'Try again.');
                     } finally {
                       setBusy(false);
                     }
@@ -142,7 +148,7 @@ export function TrackActionsModal({
               style={[sharedStyles.input, { flex: 1 }]}
             />
             <TouchableOpacity
-              disabled={busy || !newPlaylistName.trim()}
+              disabled={busy || !canEdit || !newPlaylistName.trim()}
               onPress={async () => {
                 const name = newPlaylistName.trim();
                 if (!name) return;
@@ -151,6 +157,8 @@ export function TrackActionsModal({
                   await onCreatePlaylistAndAdd(name, track.id);
                   setNewPlaylistName('');
                   onClose();
+                } catch (error) {
+                  Alert.alert('Could not create playlist', error instanceof Error ? error.message : 'Try again.');
                 } finally {
                   setBusy(false);
                 }

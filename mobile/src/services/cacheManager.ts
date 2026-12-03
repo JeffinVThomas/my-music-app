@@ -1,216 +1,267 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { Directory, File, Paths } from 'expo-file-system';
+import { addNetworkStateListener, getNetworkStateAsync, NetworkStateType } from 'expo-network';
+import { isCompleteFile, selectAutomaticEvictions } from './cachePolicy';
 import type { CacheCapMb, CacheStats, Track } from '../types';
 
-const CACHE_INDEX_KEY = 'music_vault_cache_index_v1';
-const CACHE_CAP_KEY = 'music_vault_cache_cap_mb_v1';
-const PINNED_PLAYLISTS_KEY = 'music_vault_pinned_playlists_v1';
-
 interface CacheEntry {
-  trackId: string;
   fileName: string;
   sizeBytes: number;
   lastPlayedAt: number;
+  offline: boolean;
+  sourceKey: string;
 }
 
-const cacheDir = new Directory(Paths.cache, 'music-tracks');
-const activeDownloads = new Map<string, Promise<string | null>>();
+type CacheIndex = Record<string, CacheEntry>;
+const key = (owner: string, part: string) => `music_vault_v2_${owner}_${part}`;
+const directory = (owner: string) => new Directory(Paths.document, 'music-vault-v2', owner);
 
-function ensureCacheDir(): void {
-  if (!cacheDir.exists) {
-    cacheDir.create({ intermediates: true, idempotent: true });
-  }
+const indexLocks = new Map<string, Promise<void>>();
+const downloads = new Map<string, { owner: string; offline: boolean; controller: AbortController; result: Promise<string | null> }>();
+const clearingOwners = new Set<string>();
+
+function withIndexLock<T>(owner: string, operation: () => Promise<T>): Promise<T> {
+  const result = (indexLocks.get(owner) ?? Promise.resolve()).then(operation);
+  const tail = result.then(() => {}, () => {});
+  indexLocks.set(owner, tail);
+  void tail.then(() => {
+    if (indexLocks.get(owner) === tail) indexLocks.delete(owner);
+  });
+  return result;
 }
 
-function fileNameForTrack(track: Pick<Track, 'id' | 'b2_key'>): string {
-  const dotIdx = track.b2_key.lastIndexOf('.');
-  const ext = dotIdx >= 0 ? track.b2_key.slice(dotIdx) : '.mp3';
-  return `${track.id}${ext}`;
-}
-
-async function loadIndex(): Promise<Record<string, CacheEntry>> {
-  const raw = await AsyncStorage.getItem(CACHE_INDEX_KEY);
-  if (!raw) return {};
+async function loadIndex(owner: string): Promise<CacheIndex> {
+  const raw = await AsyncStorage.getItem(key(owner, 'index'));
   try {
-    return JSON.parse(raw) as Record<string, CacheEntry>;
+    return Object.assign(Object.create(null) as CacheIndex, raw ? JSON.parse(raw) : {});
   } catch {
-    return {};
+    return Object.create(null) as CacheIndex;
   }
 }
 
-async function saveIndex(index: Record<string, CacheEntry>): Promise<void> {
-  await AsyncStorage.setItem(CACHE_INDEX_KEY, JSON.stringify(index));
+function saveIndex(owner: string, index: CacheIndex) {
+  return AsyncStorage.setItem(key(owner, 'index'), JSON.stringify(index));
 }
 
-export async function getCacheCapMb(): Promise<CacheCapMb> {
-  const raw = await AsyncStorage.getItem(CACHE_CAP_KEY);
-  const parsed = raw ? Number(raw) : 500;
-  if (parsed === 0 || parsed === 250 || parsed === 500 || parsed === 1000) {
-    return parsed;
-  }
-  return 500;
+function entryFile(owner: string, entry: CacheEntry) {
+  return new File(directory(owner), entry.fileName);
 }
 
-export async function setCacheCapMb(capMb: CacheCapMb, pinnedIds: Set<string>): Promise<CacheStats> {
-  await AsyncStorage.setItem(CACHE_CAP_KEY, String(capMb));
-  return evictToFitLimit(capMb, pinnedIds);
+function fileNameFor(track: Track) {
+  const extension = /\.(mp3|flac|m4a|wav|ogg|opus)$/i.exec(track.b2_key)?.[0] ?? '.mp3';
+  return `track-${encodeURIComponent(track.id)}${extension.toLowerCase()}`;
 }
 
-export async function loadPinnedPlaylistIds(): Promise<number[]> {
-  const raw = await AsyncStorage.getItem(PINNED_PLAYLISTS_KEY);
-  if (!raw) return [];
+function deleteFile(file: File) {
+  if (file.exists) file.delete();
+}
+
+async function getCacheCapMb(owner: string): Promise<CacheCapMb> {
+  const raw = await AsyncStorage.getItem(key(owner, 'cap'));
+  const parsed = raw === null ? 500 : Number(raw);
+  return parsed === 0 || parsed === 250 || parsed === 500 || parsed === 1000 ? parsed : 500;
+}
+
+export async function loadPinnedPlaylistIds(owner: string): Promise<number[]> {
+  const raw = await AsyncStorage.getItem(key(owner, 'pinned'));
   try {
-    return JSON.parse(raw) as number[];
+    const parsed: unknown = raw ? JSON.parse(raw) : [];
+    return Array.isArray(parsed) ? parsed.filter((id) => Number.isInteger(id)) : [];
   } catch {
     return [];
   }
 }
 
-export async function savePinnedPlaylistIds(ids: number[]): Promise<void> {
-  await AsyncStorage.setItem(PINNED_PLAYLISTS_KEY, JSON.stringify(ids));
+export function savePinnedPlaylistIds(owner: string, ids: number[]) {
+  return AsyncStorage.setItem(key(owner, 'pinned'), JSON.stringify(ids));
 }
 
-export async function getCachedTrackUri(track: Track): Promise<string | null> {
-  ensureCacheDir();
-  const index = await loadIndex();
-  const entry = index[track.id];
-  if (!entry) return null;
-
-  const file = new File(cacheDir, entry.fileName);
-  if (!file.exists) {
-    delete index[track.id];
-    await saveIndex(index);
-    return null;
-  }
-
-  entry.lastPlayedAt = Date.now();
-  await saveIndex(index);
-  return file.uri;
+function verifiedFile(owner: string, entry: CacheEntry) {
+  const file = entryFile(owner, entry);
+  return file.exists && isCompleteFile(file.size, entry.sizeBytes) ? file : null;
 }
 
-export async function cacheTrackFromUrl(
-  track: Track,
-  signedUrl: string,
-  pinnedIds: Set<string>
-): Promise<string | null> {
-  const capMb = await getCacheCapMb();
-  if (capMb === 0 && !pinnedIds.has(track.id)) {
-    return null;
-  }
-
-  const inFlight = activeDownloads.get(track.id);
-  if (inFlight) return inFlight;
-
-  const job = (async () => {
-    try {
-      ensureCacheDir();
-      const fileName = fileNameForTrack(track);
-      const target = new File(cacheDir, fileName);
-      if (target.exists) {
-        return target.uri;
-      }
-
-      const downloaded = await File.downloadFileAsync(signedUrl, target, { idempotent: true });
-      const sizeBytes = downloaded.size || Number(track.file_size) || 0;
-
-      const index = await loadIndex();
-      index[track.id] = {
-        trackId: track.id,
-        fileName,
-        sizeBytes,
-        lastPlayedAt: Date.now(),
-      };
-      await saveIndex(index);
-      await evictToFitLimit(capMb, pinnedIds);
-      return downloaded.uri;
-    } catch {
-      return null;
-    } finally {
-      activeDownloads.delete(track.id);
+export function getCachedTrackUri(owner: string, track: Track): Promise<string | null> {
+  return withIndexLock(owner, async () => {
+    const index = await loadIndex(owner);
+    const entry = index[track.id];
+    if (!entry) return null;
+    const file = entry.sourceKey === track.b2_key ? verifiedFile(owner, entry) : null;
+    if (!file) {
+      deleteFile(entryFile(owner, entry));
+      delete index[track.id];
+    } else if (!entry.offline) {
+      entry.lastPlayedAt = Date.now();
     }
-  })();
-
-  activeDownloads.set(track.id, job);
-  return job;
-}
-
-export async function evictToFitLimit(capMb: CacheCapMb, pinnedIds: Set<string>): Promise<CacheStats> {
-  ensureCacheDir();
-  const index = await loadIndex();
-  const entries = Object.values(index).filter((e) => {
-    const f = new File(cacheDir, e.fileName);
-    if (!f.exists) {
-      delete index[e.trackId];
-      return false;
-    }
-    return true;
+    if (!file || !entry.offline) await saveIndex(owner, index);
+    return file?.uri ?? null;
   });
-
-  const maxBytes = capMb * 1024 * 1024;
-  let totalBytes = entries.reduce((sum, e) => sum + e.sizeBytes, 0);
-
-  if (totalBytes > maxBytes) {
-    const evictable = entries
-      .filter((e) => !pinnedIds.has(e.trackId))
-      .sort((a, b) => a.lastPlayedAt - b.lastPlayedAt);
-
-    for (const item of evictable) {
-      if (totalBytes <= maxBytes) break;
-      const f = new File(cacheDir, item.fileName);
-      if (f.exists) f.delete();
-      delete index[item.trackId];
-      totalBytes -= item.sizeBytes;
-    }
-  }
-
-  await saveIndex(index);
-  return {
-    usedBytes: Math.max(0, totalBytes),
-    capMb,
-    cachedIds: Object.keys(index),
-  };
 }
 
-export async function removeCachedTrack(trackId: string): Promise<void> {
-  ensureCacheDir();
-  const index = await loadIndex();
-  const entry = index[trackId];
-  if (entry) {
-    const f = new File(cacheDir, entry.fileName);
-    if (f.exists) f.delete();
-    delete index[trackId];
-    await saveIndex(index);
-  }
-}
-
-export async function clearAllCache(): Promise<CacheStats> {
-  if (cacheDir.exists) {
-    cacheDir.delete();
-  }
-  ensureCacheDir();
-  await AsyncStorage.removeItem(CACHE_INDEX_KEY);
-  const capMb = await getCacheCapMb();
-  return { usedBytes: 0, capMb, cachedIds: [] };
-}
-
-export async function getCacheStats(): Promise<CacheStats> {
-  ensureCacheDir();
-  const [index, capMb] = await Promise.all([loadIndex(), getCacheCapMb()]);
+async function scanAndTrim(owner: string, capMb: CacheCapMb, evict: boolean): Promise<CacheStats> {
+  const index = await loadIndex(owner);
   let usedBytes = 0;
-  const cachedIds: string[] = [];
+  let automaticBytes = 0;
   let dirty = false;
+  for (const [id, entry] of Object.entries(index)) {
+    if (!verifiedFile(owner, entry)) {
+      deleteFile(entryFile(owner, entry));
+      delete index[id];
+      dirty = true;
+      continue;
+    }
+    usedBytes += entry.sizeBytes;
+    if (!entry.offline) automaticBytes += entry.sizeBytes;
+  }
 
-  for (const entry of Object.values(index)) {
-    const f = new File(cacheDir, entry.fileName);
-    if (f.exists) {
-      usedBytes += entry.sizeBytes;
-      cachedIds.push(entry.trackId);
-    } else {
-      delete index[entry.trackId];
+  if (evict) {
+    for (const id of selectAutomaticEvictions(index, capMb * 1024 * 1024)) {
+      const entry = index[id];
+      deleteFile(entryFile(owner, entry));
+      delete index[id];
+      usedBytes -= entry.sizeBytes;
+      automaticBytes -= entry.sizeBytes;
       dirty = true;
     }
   }
-  if (dirty) await saveIndex(index);
 
-  return { usedBytes, capMb, cachedIds };
+  if (dirty) await saveIndex(owner, index);
+  return {
+    usedBytes,
+    automaticBytes,
+    capMb,
+    cachedIds: Object.keys(index),
+    offlineIds: Object.keys(index).filter((id) => index[id].offline),
+  };
+}
+
+export function setCacheCapMb(owner: string, capMb: CacheCapMb): Promise<CacheStats> {
+  return withIndexLock(owner, async () => {
+    await AsyncStorage.setItem(key(owner, 'cap'), String(capMb));
+    return scanAndTrim(owner, capMb, true);
+  });
+}
+
+export function getCacheStats(owner: string): Promise<CacheStats> {
+  return withIndexLock(owner, async () => scanAndTrim(owner, await getCacheCapMb(owner), false));
+}
+
+export async function canAutoCache() {
+  const state = await getNetworkStateAsync();
+  return state.type === NetworkStateType.WIFI && state.isConnected === true && state.isInternetReachable !== false;
+}
+
+export function cacheTrack(
+  owner: string,
+  track: Track,
+  getUrl: () => Promise<string>,
+  offline: boolean
+): Promise<string | null> {
+  if (clearingOwners.has(owner)) return Promise.resolve(null);
+  const id = `${owner}|${track.id}`;
+  const active = downloads.get(id);
+  if (active) {
+    if (!offline || active.offline) return active.result;
+    return active.result.catch(() => null).then(() => cacheTrack(owner, track, getUrl, true));
+  }
+
+  const controller = new AbortController();
+  const result = (async () => {
+    const root = directory(owner);
+    const fileName = fileNameFor(track);
+    const target = new File(root, fileName);
+    const partial = new File(root, `${fileName}.part`);
+    let networkSubscription: { remove(): void } | undefined;
+    try {
+      const existing = await withIndexLock(owner, async () => {
+        const index = await loadIndex(owner);
+        const entry = index[track.id];
+        const file = entry?.sourceKey === track.b2_key ? verifiedFile(owner, entry) : null;
+        if (!file) return null;
+        if (!offline || entry.offline) return file.uri;
+        if (controller.signal.aborted) return null;
+        index[track.id] = { ...entry, offline: true };
+        await saveIndex(owner, index);
+        return file.uri;
+      });
+      if (existing) return existing;
+      if (!offline) {
+        const limit = (await getCacheCapMb(owner)) * 1024 * 1024;
+        if (limit === 0 || Number(track.file_size) > limit || !(await canAutoCache())) return null;
+        networkSubscription = addNetworkStateListener((state) => {
+          if (state.type !== NetworkStateType.WIFI || !state.isConnected || state.isInternetReachable === false) {
+            controller.abort();
+          }
+        });
+      }
+      const url = await getUrl();
+      if (controller.signal.aborted || (!offline && !(await canAutoCache()))) return null;
+
+      root.create({ intermediates: true, idempotent: true });
+      deleteFile(partial);
+      const downloaded = await File.createDownloadTask(url, partial, { signal: controller.signal }).downloadAsync();
+      if (!downloaded || controller.signal.aborted) return null;
+      const expected = Number(track.file_size);
+      const size = downloaded.size;
+      if (!isCompleteFile(size, expected)) throw new Error('Download is incomplete.');
+      return await withIndexLock(owner, async () => {
+        if (controller.signal.aborted) return null;
+        const index = await loadIndex(owner);
+        deleteFile(target);
+        downloaded.move(target);
+        index[track.id] = { fileName, sizeBytes: size, lastPlayedAt: Date.now(), offline, sourceKey: track.b2_key };
+        await saveIndex(owner, index);
+        const stats = await scanAndTrim(owner, await getCacheCapMb(owner), true);
+        return stats.cachedIds.includes(track.id) ? target.uri : null;
+      });
+    } finally {
+      networkSubscription?.remove();
+      // Recreate the handle: move() may repoint the downloaded File instance at the destination.
+      deleteFile(new File(root, `${fileName}.part`));
+    }
+  })().finally(() => {
+    downloads.delete(id);
+  });
+  downloads.set(id, { owner, offline, controller, result });
+  return result;
+}
+
+export function cancelCacheDownloads(owner: string) {
+  for (const download of downloads.values()) {
+    if (download.owner === owner) download.controller.abort();
+  }
+}
+
+export async function removeCachedTrack(owner: string, track: Track): Promise<void> {
+  const active = downloads.get(`${owner}|${track.id}`);
+  active?.controller.abort();
+  await active?.result.catch(() => null);
+  return withIndexLock(owner, async () => {
+    const index = await loadIndex(owner);
+    const entry = index[track.id];
+    if (entry) {
+      deleteFile(entryFile(owner, entry));
+      delete index[track.id];
+      await saveIndex(owner, index);
+    }
+    deleteFile(new File(directory(owner), fileNameFor(track)));
+  });
+}
+
+export async function clearAllCache(owner: string): Promise<CacheStats> {
+  clearingOwners.add(owner);
+  try {
+    const active = [...downloads.values()].filter((download) => download.owner === owner);
+    active.forEach((download) => download.controller.abort());
+    await Promise.allSettled(active.map((download) => download.result));
+    return await withIndexLock(owner, async () => {
+      const root = directory(owner);
+      if (root.exists) root.delete();
+      await AsyncStorage.removeItem(key(owner, 'index'));
+      await AsyncStorage.removeItem(key(owner, 'pinned'));
+      return { usedBytes: 0, automaticBytes: 0, capMb: await getCacheCapMb(owner), cachedIds: [], offlineIds: [] };
+    });
+  } finally {
+    clearingOwners.delete(owner);
+  }
 }

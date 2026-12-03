@@ -1,76 +1,108 @@
 import { NextRequest } from 'next/server';
-import { isValidTrackKey } from '@/lib/b2';
-import { bumpCatalogVersion, getCatalogVersion, getSql } from '@/lib/db';
+import { isValidTrackKey, readTrackObject } from '@/lib/b2';
+import { getSql, isTrackId } from '@/lib/db';
 import { corsOptions, jsonError, jsonOk, parseJsonBody, withAdmin, withAuth } from '@/lib/http';
 
 export const OPTIONS = corsOptions;
 
 export async function GET(req: NextRequest) {
-  return withAuth(req, async () => {
+  return withAuth(req, async ({ userId }) => {
+    const version = req.nextUrl.searchParams.get('version');
+    const number = version ? Number(version) : null;
+    const clientVersion = number !== null && Number.isInteger(number) && number > 0 && number <= 2147483647
+      ? number : null;
     const sql = getSql();
-    const clientVersionParam = req.nextUrl.searchParams.get('version');
-    const clientVersion = clientVersionParam ? Number(clientVersionParam) : null;
-    const catalogVersion = await getCatalogVersion(sql);
-
-    if (clientVersion !== null && Number.isInteger(clientVersion) && clientVersion === catalogVersion) {
-      return jsonOk({ upToDate: true, catalogVersion });
-    }
-
-    const tracks = await sql`
-      SELECT
-        id,
-        b2_key,
-        title,
-        artist,
-        album,
-        duration_sec,
-        bitrate_kbps,
-        file_size::text AS file_size,
-        mime_type,
-        is_favorite,
-        play_count
-      FROM tracks
-      ORDER BY title ASC
+    const [snapshot] = await sql`
+      SELECT m.catalog_version AS "catalogVersion",
+        COALESCE(m.catalog_version = ${clientVersion}::integer, false) AS "upToDate",
+        CASE WHEN m.catalog_version = ${clientVersion}::integer THEN NULL ELSE (
+          SELECT COALESCE(jsonb_agg(to_jsonb(t) ORDER BY t.title, t.id), '[]'::jsonb)
+          FROM (
+            SELECT t.id, t.b2_key, t.title, t.artist, t.album, t.duration_sec, t.bitrate_kbps,
+              t.file_size::text AS file_size, t.mime_type, t.play_count,
+              (f.track_id IS NOT NULL) AS is_favorite
+            FROM tracks t
+            LEFT JOIN user_track_favorites f ON f.track_id = t.id AND f.user_id = ${userId}
+            WHERE NOT t.deletion_pending
+          ) t
+        ) END AS tracks
+      FROM library_meta m WHERE m.id = 1
     `;
-
-    return jsonOk({ upToDate: false, catalogVersion, tracks });
+    if (!snapshot) return jsonError('Catalog not initialized', 503);
+    const { upToDate, catalogVersion, tracks } = snapshot;
+    return jsonOk(upToDate ? { upToDate, catalogVersion } : { upToDate, catalogVersion, tracks });
   });
 }
 
-export async function POST(req: NextRequest) {
-  return withAdmin(req, async () => {
-    const body = await parseJsonBody(req);
-    const id = typeof body.id === 'string' ? body.id.trim() : '';
-    const b2Key = typeof body.b2_key === 'string' ? body.b2_key.trim() : '';
-    const title = typeof body.title === 'string' ? body.title.trim() : '';
-    const artist = typeof body.artist === 'string' ? body.artist.trim() || null : null;
-    const album = typeof body.album === 'string' ? body.album.trim() || null : null;
-    const durationSec = typeof body.duration_sec === 'number' ? Math.round(body.duration_sec) : null;
-    const bitrateKbps = typeof body.bitrate_kbps === 'number' ? Math.round(body.bitrate_kbps) : null;
-    const fileSize = Number(body.file_size);
-    const mimeType = typeof body.mime_type === 'string' ? body.mime_type.trim() : 'audio/mpeg';
-    const originalFilename =
-      typeof body.original_filename === 'string' ? body.original_filename.trim() : title;
+function trimText(value: unknown): string | null {
+  return typeof value === 'string' ? value.trim() || null : null;
+}
 
-    if (!id || !isValidTrackKey(b2Key) || !title || !Number.isFinite(fileSize) || fileSize <= 0) {
-      return jsonError('Invalid track payload', 400);
+function metadataNumber(value: unknown) {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0 && value <= 2147483647
+    ? Math.round(value) : null;
+}
+
+export async function POST(req: NextRequest) {
+  return withAdmin(req, async ({ userId }) => {
+    const body = await parseJsonBody(req);
+    const id = body.id;
+    const b2Key = trimText(body.b2_key);
+    const title = trimText(body.title);
+    const originalName = trimText(body.original_filename) ?? title;
+    const artist = trimText(body.artist);
+    const album = trimText(body.album);
+    if (!isTrackId(id) || !b2Key || !isValidTrackKey(b2Key) || !title || !originalName ||
+        [title, originalName, artist, album].some((field) => (field?.length ?? 0) > 255)) {
+      return jsonError('Invalid track payload');
     }
 
     const sql = getSql();
-    const inserted = (await sql`
-      INSERT INTO tracks (
-        id, b2_key, title, artist, album,
-        duration_sec, bitrate_kbps, file_size, mime_type, original_filename
-      )
-      VALUES (
-        ${id}, ${b2Key}, ${title}, ${artist}, ${album},
-        ${durationSec}, ${bitrateKbps}, ${fileSize}, ${mimeType}, ${originalFilename}
-      )
-      ON CONFLICT (id) DO NOTHING
-      RETURNING id, b2_key, title, artist, album, duration_sec, bitrate_kbps, file_size::text, mime_type, is_favorite, play_count
-    `) as Array<Record<string, unknown>>;
+    const [existing] = await sql`
+      SELECT t.id, t.b2_key, t.title, t.artist, t.album, t.duration_sec, t.bitrate_kbps,
+        t.file_size::text AS file_size, t.mime_type, t.play_count, (f.track_id IS NOT NULL) AS is_favorite,
+        m.catalog_version
+      FROM tracks t CROSS JOIN library_meta m
+      LEFT JOIN user_track_favorites f ON f.user_id = ${userId} AND f.track_id = ${id}
+      WHERE t.id = ${id} AND t.b2_key = ${b2Key} AND NOT t.deletion_pending AND m.id = 1
+    `;
+    if (existing) {
+      const { catalog_version, ...track } = existing;
+      return jsonOk({ track, catalogVersion: catalog_version });
+    }
+    const [reservation] = await sql`
+      SELECT mime_type FROM pending_uploads
+      WHERE id = ${id} AND b2_key = ${b2Key} AND user_id = ${userId} AND expires_at > NOW()
+    `;
+    if (!reservation) return jsonError('Upload reservation is missing or expired', 409);
 
-    const catalogVersion = await bumpCatalogVersion(sql);
-    return jsonOk({ track: inserted[0] ?? null, catalogVersion }, 201);
+    const object = await readTrackObject(b2Key);
+    if (!object || !Number.isSafeInteger(object.size) || object.size <= 0 ||
+        object.mimeType?.split(';')[0].toLowerCase() !== reservation.mime_type) {
+      return jsonError('Upload is not ready or has an invalid content type', 409);
+    }
+    const duration = metadataNumber(body.duration_sec);
+    const bitrate = metadataNumber(body.bitrate_kbps);
+    const [result] = await sql`
+      WITH reservation AS (
+        SELECT id, b2_key, mime_type FROM pending_uploads
+        WHERE id = ${id} AND b2_key = ${b2Key} AND user_id = ${userId} AND expires_at > NOW()
+        FOR UPDATE
+      ), inserted AS (
+        INSERT INTO tracks (id, b2_key, title, artist, album, duration_sec, bitrate_kbps, file_size, mime_type, original_filename)
+        SELECT id, b2_key, ${title}, ${artist}, ${album}, ${duration}, ${bitrate}, ${object.size}, mime_type, ${originalName}
+        FROM reservation
+        ON CONFLICT DO NOTHING
+        RETURNING id, b2_key, title, artist, album, duration_sec, bitrate_kbps,
+          file_size::text AS file_size, mime_type, play_count, false AS is_favorite
+      ), consumed AS (
+        DELETE FROM pending_uploads p USING inserted i WHERE p.id = i.id RETURNING p.id
+      ), version AS (
+        UPDATE library_meta SET catalog_version = catalog_version + 1, updated_at = NOW()
+        WHERE id = 1 AND EXISTS (SELECT FROM inserted) RETURNING catalog_version
+      )
+      SELECT to_jsonb(i) AS track, v.catalog_version AS "catalogVersion" FROM inserted i CROSS JOIN version v
+    `;
+    return result ? jsonOk(result, 201) : jsonError('Reservation expired or track already exists. Retry registration.', 409);
   });
 }

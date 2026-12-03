@@ -35,6 +35,8 @@ export type SleepTimerMinutes = 0 | 15 | 30 | 60;
 
 export interface CacheStats {
   usedBytes: number;
+  automaticBytes: number;
   capMb: CacheCapMb;
   cachedIds: string[];
+  offlineIds: string[];
 }

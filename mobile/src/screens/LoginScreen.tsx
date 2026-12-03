@@ -14,9 +14,9 @@ import {
 import { useMusic } from '../state/MusicContext';
 import { colors, radius, sharedStyles, spacing, typography } from '../theme';
 
-export function LoginScreen() {
+export function LoginScreen({ initialUsername = '', onCancel }: { initialUsername?: string; onCancel?: () => void } = {}) {
   const { signIn } = useMusic();
-  const [username, setUsername] = useState('jeffin');
+  const [username, setUsername] = useState(initialUsername);
   const [password, setPassword] = useState('');
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -97,8 +97,13 @@ export function LoginScreen() {
         </View>
 
         <Text style={[typography.caption, styles.footer]}>
-          Logs in once and stays signed in securely on your phone
+          Your session is stored securely on your phone.
         </Text>
+        {onCancel && (
+          <TouchableOpacity onPress={onCancel} accessibilityRole="button">
+            <Text style={[typography.caption, styles.footer]}>Keep listening offline</Text>
+          </TouchableOpacity>
+        )}
       </KeyboardAvoidingView>
     </LinearGradient>
   );

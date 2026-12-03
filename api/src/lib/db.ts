@@ -1,25 +1,17 @@
 import { neon } from '@neondatabase/serverless';
-import { getEnv } from './env';
 
-export type SqlClient = ReturnType<typeof neon>;
-
-export function getSql(): SqlClient {
-  return neon(getEnv().databaseUrl);
+export function getSql() {
+  const url = process.env.DATABASE_URL?.trim();
+  if (!url) throw new Error('DATABASE_URL is not configured');
+  return neon(url);
 }
 
-export async function getCatalogVersion(sql: SqlClient): Promise<number> {
-  const rows = (await sql`
-    SELECT catalog_version FROM library_meta WHERE id = 1 LIMIT 1
-  `) as Array<{ catalog_version: number }>;
-  return rows[0]?.catalog_version ?? 1;
+export type SqlClient = ReturnType<typeof getSql>;
+
+export function isPositiveId(id: string): boolean {
+  return /^[1-9][0-9]{0,9}$/.test(id) && Number(id) <= 2147483647;
 }
 
-export async function bumpCatalogVersion(sql: SqlClient): Promise<number> {
-  const rows = (await sql`
-    UPDATE library_meta
-    SET catalog_version = catalog_version + 1, updated_at = NOW()
-    WHERE id = 1
-    RETURNING catalog_version
-  `) as Array<{ catalog_version: number }>;
-  return rows[0]?.catalog_version ?? 1;
+export function isTrackId(value: unknown): value is string {
+  return typeof value === 'string' && /^[a-zA-Z0-9_-]{1,128}$/.test(value);
 }

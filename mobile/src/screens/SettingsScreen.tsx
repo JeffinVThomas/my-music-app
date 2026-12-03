@@ -19,6 +19,7 @@ const SLEEP_OPTIONS: readonly SleepTimerMinutes[] = [0, 15, 30, 60];
 export function SettingsScreen() {
   const {
     user,
+    token,
     tracks,
     catalogVersion,
     cacheStats,
@@ -34,10 +35,11 @@ export function SettingsScreen() {
 
   const [uploading, setUploading] = useState(false);
 
-  const usedMb = Math.round(cacheStats.usedBytes / (1024 * 1024));
+  const usedMb = Math.round(cacheStats.automaticBytes / (1024 * 1024));
+  const downloadedMb = Math.round((cacheStats.usedBytes - cacheStats.automaticBytes) / (1024 * 1024));
   const fillRatio =
     cacheStats.capMb === 0 ? 0 : Math.min(1, usedMb / cacheStats.capMb);
-  const isAdmin = user?.role === 'admin';
+  const isAdmin = !!token && user?.role === 'admin';
 
   const handleUpload = async () => {
     setUploading(true);
@@ -64,20 +66,20 @@ export function SettingsScreen() {
 
       <View style={sharedStyles.card}>
         <View style={styles.rowBetween}>
-          <Text style={typography.h2}>Audio Disk Cache</Text>
+          <Text style={typography.h2}>Automatic Cache (Wi-Fi Only)</Text>
           <Text style={[typography.mono, { color: colors.spotifyGreen }]}>
             {usedMb} MB / {cacheStats.capMb === 0 ? 'Off' : `${cacheStats.capMb} MB`}
           </Text>
         </View>
         <Text style={[typography.caption, { marginTop: 4 }]}>
-          {cacheStats.cachedIds.length} songs cached locally (oldest unpinned auto-deletes at cap)
+          {cacheStats.offlineIds.length} offline downloads ({downloadedMb} MB). Manual downloads stay until you clear them.
         </Text>
 
         <View style={styles.progressTrack}>
           <View style={[styles.progressFill, { width: `${fillRatio * 100}%` }]} />
         </View>
 
-        <Text style={[typography.caption, styles.subLabel]}>Max Cache Cap</Text>
+        <Text style={[typography.caption, styles.subLabel]}>Automatic Cache Limit</Text>
         <View style={styles.chipRow}>
           {CACHE_OPTIONS.map((cap) => {
             const active = cacheStats.capMb === cap;
@@ -101,7 +103,7 @@ export function SettingsScreen() {
 
         <TouchableOpacity
           onPress={() =>
-            Alert.alert('Clear Cache?', 'Removes cached audio files from phone storage.', [
+            Alert.alert('Clear Saved Audio?', 'Removes automatic cache and offline downloads from this phone.', [
               { text: 'Cancel', style: 'cancel' },
               { text: 'Clear', style: 'destructive', onPress: () => void wipeCache() },
             ])
@@ -109,7 +111,7 @@ export function SettingsScreen() {
           style={styles.outlineBtn}
         >
           <Ionicons name="trash-bin-outline" size={16} color={colors.textPrimary} />
-          <Text style={typography.title}>Clear Cached Songs Now</Text>
+          <Text style={typography.title}>Clear Cache & Offline Downloads</Text>
         </TouchableOpacity>
       </View>
 
@@ -142,7 +144,7 @@ export function SettingsScreen() {
 
       <View style={styles.actions}>
         <TouchableOpacity
-          disabled={syncing}
+          disabled={syncing || !token}
           onPress={() => void syncLibrary(true)}
           style={sharedStyles.primaryPill}
         >
@@ -174,7 +176,7 @@ export function SettingsScreen() {
           onPress={() =>
             Alert.alert('Sign Out?', 'You will need your password to sign back in.', [
               { text: 'Cancel', style: 'cancel' },
-              { text: 'Sign Out', style: 'destructive', onPress: () => void signOut() },
+              { text: 'Sign Out', style: 'destructive', onPress: () => { void signOut().catch(() => Alert.alert('Could not fully clear the saved session')); } },
             ])
           }
           style={styles.signOutBtn}

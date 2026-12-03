@@ -2,6 +2,7 @@ import { Ionicons } from '@expo/vector-icons';
 import React, { useState } from 'react';
 import {
   ActivityIndicator,
+  Modal,
   StyleSheet,
   Text,
   TouchableOpacity,
@@ -25,11 +26,13 @@ export function AppShell() {
   const {
     booting,
     user,
+    token,
     playlists,
     currentTrack,
     isPlaying,
     isBuffering,
     cachedTrackSet,
+    offlineTrackSet,
     togglePlayPause,
     toggleFavorite,
     addTrackToPlaylist,
@@ -39,6 +42,7 @@ export function AppShell() {
   } = useMusic();
   const { positionSec, durationSec } = usePlaybackTime();
 
+  const [reauthOpen, setReauthOpen] = useState(false);
   const [tab, setTab] = useState<TabKey>('home');
   const [fullPlayerOpen, setFullPlayerOpen] = useState(false);
   const [actionTrack, setActionTrack] = useState<Track | null>(null);
@@ -59,6 +63,14 @@ export function AppShell() {
 
   return (
     <SafeAreaView style={sharedStyles.screen} edges={['top', 'bottom']}>
+      {!token && (
+        <TouchableOpacity onPress={() => setReauthOpen(true)} style={styles.sessionNotice} accessibilityRole="button">
+          <Text style={styles.sessionNoticeText}>Offline access only. Tap to sign in again.</Text>
+        </TouchableOpacity>
+      )}
+      <Modal visible={!token && reauthOpen} onRequestClose={() => setReauthOpen(false)}>
+        <LoginScreen initialUsername={user.username} onCancel={() => setReauthOpen(false)} />
+      </Modal>
       <View style={styles.body}>
         {tab === 'home' && <HomeScreen onSelectTrackActions={setActionTrack} />}
         {tab === 'playlists' && <PlaylistsScreen onSelectTrackActions={setActionTrack} />}
@@ -115,8 +127,9 @@ export function AppShell() {
       <TrackActionsModal
         track={actionTrack}
         playlists={playlists}
-        isAdmin={user.role === 'admin'}
-        isCached={actionTrack ? cachedTrackSet.has(actionTrack.id) : false}
+        isAdmin={!!token && user.role === 'admin'}
+        isCached={actionTrack ? offlineTrackSet.has(actionTrack.id) : false}
+        canEdit={!!token}
         onClose={() => setActionTrack(null)}
         onAddToPlaylist={addTrackToPlaylist}
         onCreatePlaylistAndAdd={async (name, trackId) => {
@@ -139,6 +152,8 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'center',
   },
+  sessionNotice: { padding: spacing.sm, alignItems: 'center', backgroundColor: colors.bgElevated },
+  sessionNoticeText: { color: colors.textPrimary, fontSize: 12 },
   body: {
     flex: 1,
   },

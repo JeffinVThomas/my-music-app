@@ -6,7 +6,12 @@
   "description": "Uploads local audio library to Backblaze B2 and builds metadata manifest",
   "scripts": {
     "dry-run": "node upload.mjs --dry-run",
+    "test": "node --no-warnings --experimental-vm-modules --test uploader.test.mjs",
     "upload": "node upload.mjs",
+    "migrate": "node migrate-db.mjs",
+    "admin": "node admin-user.mjs",
+    "claim-legacy": "node claim-legacy.mjs",
+    "storage-report": "node storage-report.mjs",
     "seed": "node seed-db.mjs",
     "sync": "node upload.mjs && node seed-db.mjs"
   },

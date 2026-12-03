@@ -13,6 +13,7 @@ import { getArtworkUrlForTrack } from './artworkLoader';
 
 let playlistInstance: AudioPlaylist | null = null;
 let audioInitialized = false;
+let initialization: Promise<void> | null = null;
 
 function canBindLockScreenService(): boolean {
   // Expo Go runs with __DEV__ === true and lacks the standalone foreground service
@@ -38,16 +39,20 @@ export async function ensureAudioPlaylist(): Promise<AudioPlaylist> {
   const supportsLockScreen = canBindLockScreenService();
 
   if (!audioInitialized) {
-    await setAudioModeAsync({
+    initialization ??= setAudioModeAsync({
       shouldPlayInBackground: true,
       playsInSilentMode: true,
       interruptionMode: 'doNotMix',
-    }).catch(() => {});
-
-    if (Platform.OS === 'android' && supportsLockScreen) {
-      await requestNotificationPermissionsAsync().catch(() => {});
-    }
-    audioInitialized = true;
+    }).then(() => {
+      audioInitialized = true;
+      // Do not block playback on a permission prompt.
+      if (Platform.OS === 'android' && supportsLockScreen) {
+        void requestNotificationPermissionsAsync().catch(() => {});
+      }
+    }).finally(() => {
+      initialization = null;
+    });
+    await initialization;
   }
 
   if (!playlistInstance) {
@@ -64,9 +69,11 @@ export async function loadPlaylistWindow(
   sources: AudioSource[],
   startIndex: number,
   currentTrack: Track,
-  loopSingle: boolean
-): Promise<AudioPlaylist> {
+  loopSingle: boolean,
+  shouldApply: () => boolean
+): Promise<AudioPlaylist | null> {
   const playlist = await ensureAudioPlaylist();
+  if (!shouldApply()) return null;
   playlist.clear();
   for (const source of sources) {
     playlist.add(source);
@@ -74,7 +81,6 @@ export async function loadPlaylistWindow(
   playlist.loop = loopSingle ? 'single' : 'none';
   if (sources.length > 0) {
     playlist.skipTo(Math.max(0, Math.min(startIndex, sources.length - 1)));
-    playlist.play();
   }
 
   if (canBindLockScreenService()) {
@@ -96,6 +102,7 @@ export async function loadPlaylistWindow(
       }
     }
   }
+  if (sources.length > 0) playlist.play();
   return playlist;
 }
 

@@ -1,51 +1,50 @@
 import crypto from 'node:crypto';
+import { promisify } from 'node:util';
 import { SignJWT, jwtVerify } from 'jose';
-import { getEnv } from './env';
 
 export type UserRole = 'admin' | 'user';
+export const SESSION_TTL_SECONDS = 7 * 24 * 3600;
+const scrypt = promisify(crypto.scrypt);
 
 export interface AuthPayload {
   userId: number;
   username: string;
   role: UserRole;
+  sessionId: string;
 }
 
 function getSecretBytes(): Uint8Array {
-  return new TextEncoder().encode(getEnv().jwtSecret);
+  const secret = process.env.JWT_SECRET?.trim();
+  if (!secret) throw new Error('JWT_SECRET is not configured');
+  return new TextEncoder().encode(secret);
 }
 
-export function verifyPassword(password: string, storedHash: string): boolean {
-  const parts = storedHash.split('$');
-  if (parts.length !== 3 || parts[0] !== 'scrypt') {
-    return false;
-  }
-  const [, salt, expectedHex] = parts;
-  const expected = Buffer.from(expectedHex, 'hex');
-  const actual = crypto.scryptSync(password, salt, 64);
-  if (actual.length !== expected.length) {
-    return false;
-  }
-  return crypto.timingSafeEqual(actual, expected);
+export async function verifyPassword(password: string, storedHash?: string): Promise<boolean> {
+  const pattern = /^scrypt\$([a-f0-9]{32})\$([a-f0-9]{128})$/i.exec(storedHash ?? '');
+  const actual = (await scrypt(password, pattern?.[1] ?? 'music-vault-dummy-salt', 64)) as Buffer;
+  const expected = pattern ? Buffer.from(pattern[2], 'hex') : Buffer.alloc(64);
+  return crypto.timingSafeEqual(actual, expected) && !!pattern;
 }
 
-export async function signAuthToken(payload: AuthPayload): Promise<string> {
-  return new SignJWT({ username: payload.username, role: payload.role })
+export async function signAuthToken(userId: number, sessionId: string, expiresAt: number): Promise<string> {
+  return new SignJWT({})
     .setProtectedHeader({ alg: 'HS256' })
-    .setSubject(String(payload.userId))
+    .setSubject(String(userId))
+    .setJti(sessionId)
     .setIssuedAt()
-    .setExpirationTime('90d')
+    .setExpirationTime(expiresAt)
     .sign(getSecretBytes());
 }
 
-export async function verifyAuthToken(token: string): Promise<AuthPayload> {
+export async function verifyAuthToken(token: string): Promise<{ userId: number; sessionId: string }> {
   const { payload } = await jwtVerify(token, getSecretBytes(), {
     algorithms: ['HS256'],
+    requiredClaims: ['sub', 'jti', 'iat', 'exp'],
   });
   const userId = Number(payload.sub);
-  const username = typeof payload.username === 'string' ? payload.username : '';
-  const role: UserRole = payload.role === 'admin' ? 'admin' : 'user';
-  if (!Number.isInteger(userId) || !username) {
+  if (!Number.isInteger(userId) || userId <= 0 || !payload.jti ||
+      !/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i.test(payload.jti)) {
     throw new Error('Invalid token payload');
   }
-  return { userId, username, role };
+  return { userId, sessionId: payload.jti };
 }

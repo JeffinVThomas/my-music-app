@@ -8,6 +8,8 @@ import type { Playlist } from '../types';
 interface PlaylistCardProps {
   playlist: Playlist;
   isPinned: boolean;
+  isPending: boolean;
+  pinDisabled: boolean;
   onOpen: () => void;
   onTogglePin: () => void;
 }
@@ -15,6 +17,8 @@ interface PlaylistCardProps {
 export function PlaylistCard({
   playlist,
   isPinned,
+  isPending,
+  pinDisabled,
   onOpen,
   onTogglePin,
 }: PlaylistCardProps) {
@@ -38,6 +42,9 @@ export function PlaylistCard({
         <View style={styles.bottomRow}>
           <Text style={styles.count}>{playlist.track_ids.length} songs</Text>
           <TouchableOpacity
+            disabled={pinDisabled}
+            accessibilityRole="button"
+            accessibilityLabel={isPinned ? 'Unpin offline playlist (keeps downloaded songs)' : 'Download this playlist'}
             onPress={(e) => {
               e.stopPropagation();
               onTogglePin();
@@ -45,7 +52,7 @@ export function PlaylistCard({
             style={[styles.pinBtn, isPinned && styles.pinBtnActive]}
           >
             <Text style={[styles.pinText, isPinned && styles.pinTextActive]}>
-              {isPinned ? 'Offline ✓' : 'Pin'}
+              {isPending ? 'Saving…' : isPinned ? 'Offline ✓' : 'Download'}
             </Text>
           </TouchableOpacity>
         </View>

@@ -1,6 +1,20 @@
 import { API_BASE_URL } from '../config/api';
 import type { Playlist, Track, User } from '../types';
 
+export class ApiResponseError extends Error {
+  constructor(message: string, readonly status: number) {
+    super(message);
+  }
+}
+
+type UnauthorizedListener = (token: string) => void;
+const unauthorizedListeners = new Set<UnauthorizedListener>();
+
+export function onUnauthorized(listener: UnauthorizedListener) {
+  unauthorizedListeners.add(listener);
+  return () => { unauthorizedListeners.delete(listener); };
+}
+
 async function requestJson<T>(
   path: string,
   options: RequestInit = {},
@@ -14,11 +28,25 @@ async function requestJson<T>(
     headers.Authorization = `Bearer ${token}`;
   }
 
-  const res = await fetch(`${API_BASE_URL}${path}`, { ...options, headers });
-  const data = await res.json().catch(() => ({}));
+  const timeout = new AbortController();
+  const timer = setTimeout(() => timeout.abort(), 15000);
+  let res: Response;
+  let data: Record<string, unknown>;
+  try {
+    res = await fetch(`${API_BASE_URL}${path}`, { ...options, headers, signal: timeout.signal });
+    data = await res.json().catch(() => ({}));
+  } catch (error) {
+    if (timeout.signal.aborted) throw new Error('The connection timed out. Try again.');
+    throw error;
+  } finally {
+    clearTimeout(timer);
+  }
   if (!res.ok) {
+    if (res.status === 401 && token && path !== '/api/auth/logout') {
+      unauthorizedListeners.forEach((listener) => listener(token));
+    }
     const msg = typeof data?.error === 'string' ? data.error : `Request failed (${res.status})`;
-    throw new Error(msg);
+    throw new ApiResponseError(msg, res.status);
   }
   return data as T;
 }
@@ -28,6 +56,10 @@ export function loginRequest(username: string, password: string) {
     method: 'POST',
     body: JSON.stringify({ username, password }),
   });
+}
+
+export function logoutRequest(token: string) {
+  return requestJson<{ ok: boolean }>('/api/auth/logout', { method: 'POST' }, token);
 }
 
 export function fetchTracksRequest(token: string, knownVersion: number | null) {
@@ -47,10 +79,10 @@ export function getStreamUrlRequest(token: string, b2Key: string) {
   );
 }
 
-export function toggleFavoriteRequest(token: string, trackId: string) {
+export function toggleFavoriteRequest(token: string, trackId: string, isFavorite: boolean) {
   return requestJson<{ id: string; is_favorite: boolean; catalogVersion: number }>(
     `/api/tracks/${encodeURIComponent(trackId)}/favorite`,
-    { method: 'POST' },
+    { method: 'POST', body: JSON.stringify({ isFavorite }) },
     token
   );
 }
@@ -64,7 +96,7 @@ export function deleteTrackRequest(token: string, trackId: string) {
 }
 
 export function getUploadUrlRequest(token: string, filename: string, mimeType: string) {
-  return requestJson<{ id: string; b2Key: string; uploadUrl: string; expiresIn: number }>(
+  return requestJson<{ id: string; b2Key: string; uploadUrl: string; expiresIn: number; mimeType?: string }>(
     '/api/upload-url',
     { method: 'POST', body: JSON.stringify({ filename, mimeType }) },
     token

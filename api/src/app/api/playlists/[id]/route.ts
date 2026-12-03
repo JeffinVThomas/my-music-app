@@ -1,60 +1,36 @@
 import { NextRequest } from 'next/server';
-import { getSql } from '@/lib/db';
+import { getSql, isPositiveId } from '@/lib/db';
 import { corsOptions, jsonError, jsonOk, parseJsonBody, withAuth } from '@/lib/http';
 
 export const OPTIONS = corsOptions;
+type RouteContext = { params: Promise<{ id: string }> };
 
-export async function PATCH(
-  req: NextRequest,
-  context: { params: Promise<{ id: string }> }
-) {
-  return withAuth(req, async () => {
-    const { id } = await context.params;
-    const playlistId = Number(id);
-    if (!Number.isInteger(playlistId) || playlistId <= 0) {
-      return jsonError('Invalid playlist id', 400);
-    }
-
+export async function PATCH(req: NextRequest, { params }: RouteContext) {
+  return withAuth(req, async ({ userId }) => {
+    const { id } = await params;
+    if (!isPositiveId(id)) return jsonError('Invalid playlist id');
     const body = await parseJsonBody(req);
     const name = typeof body.name === 'string' ? body.name.trim() : '';
-    if (!name || name.length > 100) {
-      return jsonError('Playlist name (1-100 chars) is required', 400);
-    }
+    if (!name || name.length > 100) return jsonError('Playlist name (1-100 chars) is required');
 
     const sql = getSql();
-    const rows = (await sql`
-      UPDATE playlists
-      SET name = ${name}
-      WHERE id = ${playlistId}
+    const [playlist] = await sql`
+      UPDATE playlists SET name = ${name} WHERE id = ${Number(id)} AND user_id = ${userId}
       RETURNING id, name, created_at
-    `) as Array<{ id: number; name: string; created_at: string }>;
-    if (!rows[0]) {
-      return jsonError('Playlist not found', 404);
-    }
-    return jsonOk({ playlist: rows[0] });
+    `;
+    return playlist ? jsonOk({ playlist }) : jsonError('Playlist not found', 404);
   });
 }
 
-export async function DELETE(
-  req: NextRequest,
-  context: { params: Promise<{ id: string }> }
-) {
-  return withAuth(req, async () => {
-    const { id } = await context.params;
+export async function DELETE(req: NextRequest, { params }: RouteContext) {
+  return withAuth(req, async ({ userId }) => {
+    const { id } = await params;
+    if (!isPositiveId(id)) return jsonError('Invalid playlist id');
     const playlistId = Number(id);
-    if (!Number.isInteger(playlistId) || playlistId <= 0) {
-      return jsonError('Invalid playlist id', 400);
-    }
-
     const sql = getSql();
-    const rows = (await sql`
-      DELETE FROM playlists
-      WHERE id = ${playlistId}
-      RETURNING id
-    `) as Array<{ id: number }>;
-    if (!rows[0]) {
-      return jsonError('Playlist not found', 404);
-    }
-    return jsonOk({ deleted: true, id: playlistId });
+    const [row] = await sql`
+      DELETE FROM playlists WHERE id = ${playlistId} AND user_id = ${userId} RETURNING id
+    `;
+    return row ? jsonOk({ deleted: true, id: playlistId }) : jsonError('Playlist not found', 404);
   });
 }

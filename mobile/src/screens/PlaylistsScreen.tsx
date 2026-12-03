@@ -25,6 +25,9 @@ export function PlaylistsScreen({ onSelectTrackActions }: PlaylistsScreenProps) 
     tracks,
     playlists,
     pinnedPlaylistIds,
+    pendingPlaylistIds,
+    offlineTrackSet,
+    token,
     currentTrack,
     isPlaying,
     cachedTrackSet,
@@ -101,8 +104,16 @@ export function PlaylistsScreen({ onSelectTrackActions }: PlaylistsScreenProps) 
                     text: 'Delete',
                     style: 'destructive',
                     onPress: async () => {
-                      await deletePlaylist(activePlaylist.id);
-                      setSelectedPlaylist(null);
+                      if (!token) {
+                        Alert.alert('Sign in to edit playlists');
+                        return;
+                      }
+                      try {
+                        await deletePlaylist(activePlaylist.id);
+                        setSelectedPlaylist(null);
+                      } catch (error) {
+                        Alert.alert('Could not delete playlist', error instanceof Error ? error.message : 'Try again.');
+                      }
                     },
                   },
                 ])
@@ -154,9 +165,17 @@ export function PlaylistsScreen({ onSelectTrackActions }: PlaylistsScreenProps) 
               onPress={async () => {
                 const trimmed = newName.trim();
                 if (!trimmed) return;
-                await createPlaylist(trimmed);
-                setNewName('');
-                setCreating(false);
+                if (!token) {
+                  Alert.alert('Sign in to edit playlists');
+                  return;
+                }
+                try {
+                  await createPlaylist(trimmed);
+                  setNewName('');
+                  setCreating(false);
+                } catch (error) {
+                  Alert.alert('Could not create playlist', error instanceof Error ? error.message : 'Try again.');
+                }
               }}
               style={sharedStyles.primaryPill}
             >
@@ -175,9 +194,29 @@ export function PlaylistsScreen({ onSelectTrackActions }: PlaylistsScreenProps) 
         renderItem={({ item }) => (
           <PlaylistCard
             playlist={item}
-            isPinned={pinnedPlaylistIds.includes(item.id)}
+            isPinned={pinnedPlaylistIds.includes(item.id) && item.track_ids.length > 0
+              && item.track_ids.every((id) => offlineTrackSet.has(id))}
+            isPending={pendingPlaylistIds.includes(item.id)}
+            pinDisabled={pendingPlaylistIds.length > 0 || (!token && !item.track_ids.every((id) => offlineTrackSet.has(id)))}
             onOpen={() => setSelectedPlaylist(item)}
-            onTogglePin={() => void togglePlaylistPin(item.id)}
+            onTogglePin={() => {
+              const apply = () => {
+                void togglePlaylistPin(item.id).catch((error) =>
+                  Alert.alert('Could not save playlist offline', error instanceof Error ? error.message : 'Try again.'));
+              };
+              const missing = item.track_ids.filter((id) => !cachedTrackSet.has(id));
+              if (!missing.length || !token) {
+                apply();
+                return;
+              }
+              const missingIds = new Set(missing);
+              const mb = Math.ceil(tracks.reduce((bytes, track) => missingIds.has(track.id)
+                ? bytes + (Number(track.file_size) || 0) : bytes, 0) / 1024 / 1024);
+              Alert.alert('Download playlist?', `${missing.length} songs to download${mb ? ` (~${mb} MB)` : ''}. This may use mobile data.`, [
+                { text: 'Cancel', style: 'cancel' },
+                { text: 'Download', onPress: apply },
+              ]);
+            }}
           />
         )}
         ListEmptyComponent={
